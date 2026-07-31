@@ -27,6 +27,7 @@ main.py                   核心系統 (單檔案):
                             7. 模組5 損耗% 計算 + 視覺化
                             8. run_pipeline() 整合流程 + CLI 入口
 gui.py                    桌面 GUI (Tkinter)，包裝 main.run_pipeline() 提供輸入/輸出操作介面
+run_gui.bat               Windows 一鍵啟動腳本 (雙擊即可開啟 GUI)
 synthetic_data.py        合成測試圖產生器 (無真實刀片照片時的驗證資料)
 test_pipeline.py          驗收測試腳本 (呼叫 main.run_pipeline，對應專案 4 項驗收標準)
 roi_defs/                 ROI 定義 json 輸出目錄
@@ -54,6 +55,10 @@ python test_pipeline.py
 ```bash
 python gui.py
 ```
+
+Windows 使用者也可以直接雙擊 `run_gui.bat` 一鍵啟動 (會自動偵測含
+opencv-python/numpy/matplotlib/Pillow 的 Python 環境，找不到時會提示安裝
+`requirements.txt`)。
 
 不需要額外框架，用標準函式庫 `tkinter` + `Pillow` 顯示影像縮圖:
 

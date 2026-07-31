@@ -4,39 +4,54 @@
 損耗百分比，並以**輪廓幾何偏差**（而非像素顏色/亮度）判定缺陷，自動排除表面
 汙漬造成的誤判。
 
+**分割改用 SAM2**：真實照片的背景不均勻（一側白牆、一側金屬治具），傳統閾值/
+mean-shift 分割無法把陶瓷片與治具乾淨分開；改用 SAM2 點擊式分割後可精準只框出
+待測刀片。
+
 ## 環境需求
 
-- Python 3.10+ (本機驗證使用 Anaconda Python 3.9 + opencv-python 4.13 / numpy 1.26 / matplotlib 3.8)
-- `pip install opencv-python numpy matplotlib`
+分割功能需要 **SAM2 專屬環境**（與一般 opencv 專案不同）：
+
+| 項目 | 版本 (本機實測) |
+|---|---|
+| conda 環境 | `sam2` |
+| Python | 3.10.19 |
+| torch / torchvision | 2.5.1+cu121 / 0.20.1+cu121 |
+| GPU | NVIDIA RTX 3080 (CUDA) |
+| sam2 套件 | 由 `segment-anything-2` repo 以 `pip install -e .` 安裝 |
+| 模型權重 | `sam2.1_hiera_large.pt` (約 898MB) |
+
+執行前請先 `conda activate sam2`，或直接雙擊 `.bat` 啟動腳本（會自動偵測環境）。
+
+**模型權重不納入版控**（`.gitignore` 已排除 `*.pt`）。程式會依序搜尋：
+1. 環境變數 `SAM2_CHECKPOINT`
+2. 專案下的 `checkpoints/`
+3. `Desktop\segment-anything-2\checkpoints`
+
+CPU 也能跑（會自動 fallback），但速度會慢很多。
 
 ## 專案結構
-
-核心系統整合為單一檔案 `main.py`，內含前處理、ROI、對齊、缺陷偵測、損耗計算與
-視覺化的完整邏輯 (依序以區塊註解 1~8 標示)，一次執行 `run_pipeline()` 就會依序
-把對齊、幾何比對、缺陷驗證跑完；測試資料產生與驗收腳本仍拆成獨立檔案，方便單獨
-重跑而不動到核心邏輯:
 
 ```
 main.py                   核心系統 (單檔案):
                             1. Config          全域可調參數
                             2. Contour utils   等弧長重取樣/法向量/最近點/平滑
-                            3. 模組1 前處理與輪廓擷取
+                            3. 模組1 灰階閾值分割 (僅供合成測試圖，真實照片用 SAM2)
                             4. 模組2 ROI 選取工具
                             5. 模組3 影像對齊 (ORB+RANSAC / PCA+ICP + 比較)
                             6. 模組4 缺陷偵測 (僅用幾何座標)
                             7. 模組5 損耗% 計算 + 視覺化
-                            8. run_pipeline() 整合流程 + CLI 入口
-gui.py                    桌面 GUI (Tkinter)，包裝 main.run_pipeline() 提供輸入/輸出操作介面
-contour_tool.py           輪廓框線圖工具 (pipeline 第一步): 單張影像即時調參數看輪廓結果
-interactive_segment.py   點擊式互動分割核心邏輯 (mean-shift + flood fill + 可選 GrabCut)
-segment_click_tool.py    點擊式互動分割工具: 點一下選出要辨識的區域 (背景不均勻時用這個)
-run_gui.bat               Windows 一鍵啟動腳本 (雙擊即可開啟比對 GUI)
-run_contour_tool.bat      Windows 一鍵啟動腳本 (雙擊即可開啟輪廓框線圖工具)
-run_segment_tool.bat      Windows 一鍵啟動腳本 (雙擊即可開啟點擊式分割工具)
-synthetic_data.py        合成測試圖產生器 (無真實刀片照片時的驗證資料)
-test_pipeline.py          驗收測試腳本 (呼叫 main.run_pipeline，對應專案 4 項驗收標準)
+                            8. segment_images() / run_pipeline() 整合流程 + CLI
+sam2_segment.py           SAM2 分割核心: 模型載入/快取、點擊分割、EXIF 方向處理
+sam2_tool.py              SAM2 點擊式分割工具 (單張影像，用來確認點擊位置與輪廓)
+gui.py                    完整比對 GUI: 標準品/樣品各點擊分割 + 框選 ROI + 執行比對
+run_gui.bat               一鍵啟動比對 GUI
+run_sam2_tool.bat         一鍵啟動 SAM2 分割工具
+_find_sam2_python.bat     共用腳本: 自動尋找含 sam2 的 Python 環境
+synthetic_data.py         合成測試圖產生器 (幾何驗收測試用)
+test_pipeline.py          驗收測試腳本 (用閾值分割，不需要 GPU/SAM2 也能跑)
 roi_defs/                 ROI 定義 json 輸出目錄
-test_data/                 合成測試影像輸出目錄
+test_data/                 測試影像目錄
 output/                    視覺化結果輸出目錄
 ```
 
@@ -55,86 +70,80 @@ python test_pipeline.py
 3. 檢查 6 項判定 (對應專案的 4 項驗收標準，其中標準4拆成 identical/chipped/stained
    三種微擾情境驗證)，全部通過會印出「全部通過」。
 
-## 輪廓框線圖工具 (pipeline 第一步，先驗證輪廓擷取)
+## SAM2 分割工具 (先用它確認點擊位置)
 
-在做 ROI/對齊/比對之前，先用這個工具確認「輪廓擷取」這一步在實際照片上準不準:
-
-```bash
-python contour_tool.py
-```
-
-Windows 使用者可雙擊 `run_contour_tool.bat` 一鍵啟動。選一張影像後會即時顯示
-偵測到的輪廓框線 (綠線)，並提供二值化方法、明暗極性 (`invert_binary`)、模糊/
-形態學核大小、最小輪廓面積等參數即時調整，方便針對實際拍攝環境校正。可另存
-框線圖結果。
-
-> 實測發現：目前的真實照片背景並非單一均勻底色 (一側是白牆紋理、一側是深色
-> 物體)，單純灰階二值化只能正確框出物體對著白牆的邊，物體與深色背景交界處
-> 無法乾淨分離——這時請改用下面的「點擊式互動分割工具」。
-
-## 點擊式互動分割工具 (背景不均勻、需要手動點選目標區域時用)
-
-效果類似 SAM「點一下選出區域」，但不需要模型/GPU，用傳統影像處理實作:
-先用 mean-shift 濾波把整張影像攤平成大片近似單一顏色的區塊，使用者點擊
-目標物體後，從該點做 flood fill 抓出顏色相近且相連的區域，畫出輪廓框線。
-特別適合「待測物體顏色與背景/其他物體有明顯色相差異」的情況 (例如米色陶瓷
-片 vs 灰階金屬治具/牆面)。
+單張影像點一下就分割出物體，用來確認「該點哪裡」以及輪廓抓得準不準：
 
 ```bash
-python segment_click_tool.py
+python sam2_tool.py
 ```
 
-Windows 使用者可雙擊 `run_segment_tool.bat` 一鍵啟動。選好影像後，工具會
-在背景計算 mean-shift 底圖 (約 3~6 秒，視影像大小)，完成後直接點擊畫面中
-要辨識瑕疵的區域即可看到綠色輪廓框線與面積數字。可調整「顏色容忍度」
-(選太大/太小時) 或勾選「GrabCut 細修邊界」(較慢但邊界更貼合) 後重新點擊。
-核心邏輯在 [interactive_segment.py](interactive_segment.py)，回傳結構與
-`main.py` 的 `extract_contour()` 相容，之後可直接接上 ROI/對齊/缺陷偵測流程。
+或雙擊 `run_sam2_tool.bat`。
 
-## 桌面 GUI (輸入/輸出操作介面，完整比對流程)
+- **左鍵點擊** = 選取該物體（約 0.2 秒）
+- **右鍵點擊** = 排除該區域（加入負向提示點後自動重新分割）
+- **切換候選 mask** = SAM2 一次會給多個候選，按這個在它們之間切換
+- 可另存輪廓框線圖與遮罩
+
+> **重要**：SAM2 自評分數最高的 mask 不一定是你要的物體。實測中某個點擊位置
+> 拿到 score=0.9951 的 mask，結果框的是「整片治具+刀片」而不是刀片本身。
+> 遇到範圍不對時，用右鍵排除或切換候選 mask 修正。
+
+## 完整比對 GUI
 
 ```bash
 python gui.py
 ```
 
-Windows 使用者也可以直接雙擊 `run_gui.bat` 一鍵啟動 (會自動偵測含
-opencv-python/numpy/matplotlib/Pillow 的 Python 環境，找不到時會提示安裝
-`requirements.txt`)。
+或雙擊 `run_gui.bat`。操作流程：
 
-不需要額外框架，用標準函式庫 `tkinter` + `Pillow` 顯示影像縮圖:
+1. 上方「瀏覽」分別選擇標準品與待測樣品影像
+2. 在**「標準品」分頁**左鍵點擊刀片 → SAM2 分割出輪廓（綠線）
+3. 切到**「樣品」分頁**左鍵點擊刀片 → 同樣分割
+   （兩張圖各需點一次，因為手持拍攝時物體位置不同，**不能共用同一個點**）
+4. 回到「標準品」分頁，勾選「框選 ROI 模式」，拖曳框出要比對的區域
+5. 按「執行比對」
 
-- **輸入**: 上方「瀏覽」選擇標準品/待測樣品影像；標準品會顯示在左側畫布並疊上偵測到
-  的輪廓 (綠線)，直接用滑鼠拖曳框選比對區域 (ROI，黃色矩形)；也可以指定既有的
-  ROI json 路徑並按「載入既有 ROI」沿用先前定義。可選擇對齊方法 (auto/orb/icp)
-  與輸出圖檔路徑。
-- **輸出**: 按「執行比對 (Run)」後，右側會顯示損耗% (大字)、對齊方法與殘差、
-  缺陷區段數、偏差面積等數字，以及完整的視覺化疊圖 (標準品綠線 / 樣品紅線 /
-  缺陷橘線)。運算在背景執行緒進行，不會卡住視窗。
+輸出：損耗%（大字）、對齊方法與殘差、缺陷區段數、偏差面積，以及視覺化疊圖
+（標準品綠線 / 樣品紅線 / 缺陷橘線）。所有運算在背景執行緒進行，不會卡住視窗。
 
-GUI 只是 `main.run_pipeline()` 的操作介面，核心比對/驗證邏輯完全共用，兩者算出
-的損耗% 會一致。
+若對齊殘差 > 30px 會跳出警告，提醒損耗% 可能不可信（通常代表兩張圖分割到的
+不是同一個物體，或拍攝角度差異過大）。
+
+GUI 只是 `main.run_pipeline()` 的操作介面，核心邏輯完全共用，與 CLI 算出的
+損耗% 一致（實測兩者皆為 7.21%，對齊殘差 8.196px）。
 
 ## 對真實照片使用 Demo (CLI)
 
 ```bash
-python main.py --golden path/to/golden.jpg --sample path/to/sample.jpg \
-    --roi roi_defs/blade_roi.json --roi-rect 100,50,80,200 \
+python main.py --golden test_data/S__119775292_0.jpg --sample test_data/S__119775293_0.jpg \
+    --golden-click 604,1612 --sample-click 907,1612 \
+    --roi roi_defs/blade_roi.json --roi-rect 400,1200,900,900 \
     --method auto --out output/result.png
 ```
 
+- `--golden-click x,y` / `--sample-click x,y`: **點在待測物體上**的座標，SAM2 依此
+  分割。省略 `--sample-click` 會沿用 `--golden-click`，但**只有在固定治具、兩張圖
+  物體位置幾乎相同時才適用**；手持拍攝請兩個都給。座標可先用 `sam2_tool.py` 確認。
+- `--segmenter`: `sam2` (預設) 或 `threshold` (合成圖/乾淨單色背景，不需要 GPU)。
 - `--roi`: ROI 定義 json 的讀取/儲存路徑。若檔案已存在，直接讀取沿用。
-- `--roi-rect x,y,w,h`: 若 `--roi` 指定的檔案不存在，用這個矩形 (影像像素座標)
-  在標準品輪廓上建立新的 ROI 並存檔。之後同一片刀的其他樣品都可以重複使用同一個
-  ROI 定義檔 (不需要每次都重新框選)。
-- 若兩者皆未提供，會嘗試開啟 OpenCV 互動式視窗，用滑鼠拖曳框選 ROI 矩形
-  (需要有顯示器的環境)。
+- `--roi-rect x,y,w,h`: 若 `--roi` 指定的檔案不存在，用這個矩形建立新的 ROI 並存檔。
+  之後同一片刀的其他樣品都可以重複使用同一個 ROI 定義檔。
 - `--method`: `auto` (預設，兩種對齊方法都跑，挑選殘差較小者)、`orb`、`icp`。
 
-執行後會在終端機印出使用的對齊方法、殘差、損耗% 等摘要 JSON，並在 `--out`
-路徑輸出視覺化圖片。
+執行後會印出 SAM2 分割結果 (輪廓點數/score)、對齊方法與殘差、損耗% 摘要 JSON，
+並在 `--out` 路徑輸出視覺化圖片。
+
+> **判讀提醒**：先看「對齊殘差」再看損耗%。殘差在個位數 px 才代表兩張輪廓確實
+> 對上了；若殘差高達數十甚至上百 px，多半是某張圖分割到錯的物體，此時的損耗%
+> 沒有意義。實測用錯的 `--sample-click` 會得到殘差 164px / 損耗 197%（無效），
+> 改成正確的點後變成殘差 8.2px / 損耗 7.21%（合理）。
 
 ## 核心設計原則
 
+- **分割用 SAM2，比對用幾何**：SAM2 只負責「把待測物體從背景切出來」這一步，
+  切出來之後的對齊、缺陷判定、損耗計算完全是幾何運算，不碰像素顏色。
+  這個分工讓分割能應付複雜背景，同時保留「汙漬不會被誤判」的原始設計原則。
 - **缺陷判定只看輪廓幾何座標，不看像素顏色/亮度**：`main.py` 的模組4區塊 (`detect_defects`)
   從頭到尾只操作對齊後的輪廓點座標 (`canonical_resample` 重新取樣後的點)，計算樣品邊緣
   相對標準邊緣沿法向量方向的偏移量。表面汙漬只改變顏色/紋理、不改變幾何輪廓，
@@ -149,10 +158,23 @@ python main.py --golden path/to/golden.jpg --sample path/to/sample.jpg \
   `compare_and_align` 兩者都跑並依對齊後殘差 (輪廓最近點平均距離) 挑選較穩定的結果。
   實測發現：合成測試圖是均勻色塊、幾乎沒有紋理特徵，ORB 常因特徵點不足而失敗，
   此時系統會自動退回使用 PCA+ICP；真實刀片照片若表面紋理豐富，ORB 可能會勝出。
-- **一次呼叫跑完對齊+驗證+比對**：`run_pipeline()` 是唯一的整合入口，內部依序呼叫
-  `extract_contour` → ROI 建立/讀取 → `compare_and_align` → `transform_points` →
-  `detect_defects` → `compute_loss_percent` → `visualize_result`，不需要手動分開執行
-  多支程式；`main.py` 本身也可以直接當函式庫 `import` 使用 (`from main import run_pipeline`)。
+- **一次呼叫跑完分割+對齊+比對**：`run_pipeline()` 是唯一的整合入口，內部依序呼叫
+  `segment_images` (SAM2 或閾值) → ROI 建立/讀取 → `compare_and_align` →
+  `transform_points` → `detect_defects` → `compute_loss_percent` → `visualize_result`；
+  `main.py` 也可以直接當函式庫 `import` 使用 (`from main import run_pipeline`)。
+- **EXIF 方向統一處理**：手機照片常帶 EXIF Orientation 標籤。`sam2_segment.load_image_bgr()`
+  在載入時就把方向轉正，確保顯示、點擊座標、分割、輪廓都在同一個座標系下。
+
+## 已知限制與後續工作
+
+- **每張圖都要各自點一次**。目前沒有自動追蹤同一個物體的機制；若之後改用固定
+  治具拍攝且物體位置穩定，可以考慮共用點擊座標，或用 SAM2 的 video predictor
+  在多張影像間傳播遮罩。
+- **目前的測試照片不是「同一片刀的標準品 vs 樣品」**，而是不同刀片的手持照片，
+  因此算出的 7.21% 只驗證了流程可跑通，不代表真實損耗。要做真正的驗收，需要
+  同一片刀在固定治具下拍的標準品照 + 已知缺角的樣品照。
+- **損耗% 公式尚未用實測數據校正**：`reference_depth_px` 目前是預設值，
+  需要依實際刀刃尺寸校正（見下方參數表）。
 
 ## 損耗% 計算方式
 

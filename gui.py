@@ -1,15 +1,20 @@
 """
-陶瓷刀刃缺角/裂痕影像比對檢測 -- 桌面 GUI (Tkinter)。
+陶瓷刀刃缺角/裂痕影像比對檢測 -- 桌面 GUI (SAM2 分割版)。
 
-提供最基本的「輸入 -> 輸出」操作介面，包住 main.py 的 run_pipeline():
-  輸入: 標準品影像、待測樣品影像、ROI (在畫面上拖曳框選，或載入既有 json)
-  輸出: 損耗% 數字、對齊方法/殘差、視覺化疊圖 (直接顯示在視窗內)
+操作流程:
+  1. 選擇標準品影像與待測樣品影像
+  2. 在「標準品」分頁左鍵點擊刀片 -> SAM2 分割出輪廓 (綠線)
+     在「樣品」分頁左鍵點擊刀片 -> 同樣分割出輪廓
+     (兩張圖各自需要點一次，因為手持拍攝時物體位置不一定相同)
+  3. 回到「標準品」分頁，勾選「框選 ROI 模式」後拖曳滑鼠框出要比對的區域
+  4. 按「執行比對」-> 輸出損耗%、對齊殘差與視覺化疊圖
 
-執行:
+執行 (必須用 sam2 專屬環境):
+    conda activate sam2
     python gui.py
+或直接雙擊 run_gui.bat
 
-僅使用標準函式庫 (tkinter) + Pillow 顯示影像縮圖，核心運算邏輯完全沿用
-main.py，不重複實作。
+核心運算邏輯全部沿用 main.py / sam2_segment.py，這裡只是操作介面。
 """
 
 from __future__ import annotations
@@ -22,102 +27,124 @@ from tkinter import ttk, filedialog, messagebox
 import cv2
 from PIL import Image, ImageTk
 
-from main import (
-    DEFAULT_CONFIG, extract_contour, draw_contour_overlay, create_roi_from_rect,
-    RoiDefinition, run_pipeline,
-)
+from main import RoiDefinition, run_pipeline
+from sam2_segment import Sam2Segmenter, Sam2Config, load_image_bgr
 
-GOLDEN_CANVAS_W, GOLDEN_CANVAS_H = 620, 380
-RESULT_CANVAS_W, RESULT_CANVAS_H = 820, 410
+CANVAS_W, CANVAS_H = 640, 520
+RESULT_CANVAS_W, RESULT_CANVAS_H = 900, 450
 
 
-def load_fitted(path: str, max_w: int, max_h: int):
-    """讀取影像並縮放至畫布大小內 (保持長寬比)，回傳 (PIL.Image 原圖, 縮放後 PIL.Image, scale)。"""
-    img = Image.open(path).convert("RGB")
-    w, h = img.size
-    scale = min(max_w / w, max_h / h)
-    disp = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
-    return img, disp, scale
+class _ImageSlot:
+    """儲存一張影像 (標準品或樣品) 的狀態。"""
+
+    def __init__(self, label):
+        self.label = label
+        self.path = None
+        self.image_bgr = None
+        self.embedding_ready = False
+        self.click = None          # (x, y) 原始影像座標
+        self.result = None         # SegmentResult
+        self.display_scale = 1.0
 
 
 class BladeInspectorGUI(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("陶瓷刀刃缺角/裂痕影像比對檢測")
-        self.geometry("1480x900")
+        self.title("陶瓷刀刃缺角/裂痕影像比對檢測 (SAM2)")
+        self.geometry("1620x950")
 
-        self.golden_path = tk.StringVar()
-        self.sample_path = tk.StringVar()
-        self.roi_path = tk.StringVar(value="roi_defs/blade_roi.json")
-        self.out_path = tk.StringVar(value="output/result.png")
+        self.golden = _ImageSlot("標準品")
+        self.sample = _ImageSlot("樣品")
+
+        self.golden_path_var = tk.StringVar()
+        self.sample_path_var = tk.StringVar()
+        self.roi_path_var = tk.StringVar(value="roi_defs/blade_roi.json")
+        self.out_path_var = tk.StringVar(value="output/result.png")
         self.method_var = tk.StringVar(value="auto")
-        self.status_var = tk.StringVar(value="請先選擇標準品影像，並在下方畫面框選比對區域 (ROI)。")
+        self.roi_mode = tk.BooleanVar(value=False)
+        self.status_var = tk.StringVar(value="請先選擇標準品與樣品影像。")
 
-        self.golden_scale = 1.0
-        self.golden_photo = None
-        self.roi_rect_canvas_id = None
-        self.roi_rect_original = None   # (x, y, w, h) 原始像素座標
+        self.segmenter = Sam2Segmenter(Sam2Config())
+        self.active = self.golden
+
+        self.roi_rect_original = None
         self._drag_start = None
-
-        self.result_photo = None
+        self._roi_canvas_id = None
+        self._busy = False
         self._running = False
+        self.photo = None
+        self.result_photo = None
 
         self._build_layout()
 
     # ------------------------------------------------------------------
-    # UI 佈局
+    # 版面
     # ------------------------------------------------------------------
     def _build_layout(self):
         top = ttk.Frame(self, padding=8)
         top.pack(fill="x")
+        self._file_row(top, "標準品影像:", self.golden_path_var,
+                       lambda: self._pick_image(self.golden), 0)
+        self._file_row(top, "待測樣品影像:", self.sample_path_var,
+                       lambda: self._pick_image(self.sample), 1)
 
-        self._file_row(top, "標準品影像 (golden):", self.golden_path, self._on_pick_golden, row=0)
-        self._file_row(top, "待測樣品影像 (sample):", self.sample_path, self._on_pick_sample, row=1)
-
-        roi_row = ttk.Frame(top)
-        roi_row.grid(row=2, column=0, columnspan=3, sticky="we", pady=(4, 0))
-        ttk.Label(roi_row, text="ROI 定義檔 (.json):", width=20).pack(side="left")
-        ttk.Entry(roi_row, textvariable=self.roi_path).pack(side="left", fill="x", expand=True, padx=4)
-        ttk.Button(roi_row, text="瀏覽", command=self._on_pick_roi_path).pack(side="left")
-        ttk.Button(roi_row, text="載入既有 ROI", command=self._on_load_roi).pack(side="left", padx=(4, 0))
-
-        opt_row = ttk.Frame(top)
-        opt_row.grid(row=3, column=0, columnspan=3, sticky="we", pady=(4, 0))
-        ttk.Label(opt_row, text="對齊方法:").pack(side="left")
-        ttk.Combobox(opt_row, textvariable=self.method_var, values=["auto", "orb", "icp"],
-                     width=8, state="readonly").pack(side="left", padx=(4, 16))
-        ttk.Label(opt_row, text="輸出圖檔路徑:").pack(side="left")
-        ttk.Entry(opt_row, textvariable=self.out_path, width=30).pack(side="left", padx=4)
-        ttk.Button(opt_row, text="瀏覽", command=self._on_pick_out_path).pack(side="left")
-
+        opt = ttk.Frame(top)
+        opt.grid(row=2, column=0, columnspan=3, sticky="we", pady=(6, 0))
+        ttk.Label(opt, text="ROI 檔:").pack(side="left")
+        ttk.Entry(opt, textvariable=self.roi_path_var, width=28).pack(side="left", padx=4)
+        ttk.Button(opt, text="載入既有 ROI", command=self._load_roi).pack(side="left")
+        ttk.Label(opt, text="  對齊:").pack(side="left")
+        ttk.Combobox(opt, textvariable=self.method_var, values=["auto", "orb", "icp"],
+                     width=6, state="readonly").pack(side="left", padx=4)
+        ttk.Label(opt, text="  輸出:").pack(side="left")
+        ttk.Entry(opt, textvariable=self.out_path_var, width=26).pack(side="left", padx=4)
         top.columnconfigure(1, weight=1)
 
-        # --- 中段: 左邊 ROI 框選畫布 / 右邊結果畫布 ---
-        mid = ttk.Frame(self, padding=8)
-        mid.pack(fill="both", expand=True)
+        body = ttk.Frame(self, padding=8)
+        body.pack(fill="both", expand=True)
 
-        left = ttk.LabelFrame(mid, text="標準品影像 -- 拖曳滑鼠框選比對區域 (ROI)")
-        left.pack(side="left", fill="both", padx=(0, 8))
-        self.golden_canvas = tk.Canvas(left, width=GOLDEN_CANVAS_W, height=GOLDEN_CANVAS_H,
-                                        bg="#dddddd", cursor="cross")
-        self.golden_canvas.pack(padx=6, pady=6)
-        self.golden_canvas.bind("<ButtonPress-1>", self._on_canvas_press)
-        self.golden_canvas.bind("<B1-Motion>", self._on_canvas_drag)
-        self.golden_canvas.bind("<ButtonRelease-1>", self._on_canvas_release)
+        left = ttk.Frame(body)
+        left.pack(side="left", fill="both")
 
-        right = ttk.LabelFrame(mid, text="比對結果")
-        right.pack(side="left", fill="both", expand=True)
-        self.result_canvas = tk.Canvas(right, width=RESULT_CANVAS_W, height=RESULT_CANVAS_H, bg="white")
+        self.tabs = ttk.Notebook(left)
+        self.tabs.pack(fill="both")
+        self.golden_tab = ttk.Frame(self.tabs)
+        self.sample_tab = ttk.Frame(self.tabs)
+        self.tabs.add(self.golden_tab, text="標準品 (點擊分割 + 框選 ROI)")
+        self.tabs.add(self.sample_tab, text="樣品 (點擊分割)")
+        self.tabs.bind("<<NotebookTabChanged>>", self._on_tab_change)
+
+        # 兩個分頁共用同一個 canvas，切換分頁時重畫
+        self.canvas = tk.Canvas(left, width=CANVAS_W, height=CANVAS_H,
+                                bg="#dddddd", cursor="cross")
+        self.canvas.pack(padx=4, pady=6)
+        self.canvas.bind("<Button-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<Button-3>", self._on_right_click)
+
+        ctrl = ttk.Frame(left)
+        ctrl.pack(fill="x", padx=4)
+        ttk.Checkbutton(ctrl, text="框選 ROI 模式 (拖曳滑鼠框出比對區域)",
+                        variable=self.roi_mode).pack(side="left")
+        ttk.Button(ctrl, text="清除本張分割", command=self._clear_active).pack(side="right")
+
+        right = ttk.Frame(body)
+        right.pack(side="left", fill="both", expand=True, padx=(8, 0))
+
+        res_frame = ttk.LabelFrame(right, text="比對結果")
+        res_frame.pack(fill="both", expand=True)
+        self.result_canvas = tk.Canvas(res_frame, width=RESULT_CANVAS_W,
+                                        height=RESULT_CANVAS_H, bg="white")
         self.result_canvas.pack(padx=6, pady=6)
 
-        info = ttk.Frame(right)
+        info = ttk.Frame(res_frame)
         info.pack(fill="x", padx=6, pady=(0, 6))
-        self.loss_label = ttk.Label(info, text="損耗%: --", font=("Segoe UI", 20, "bold"))
+        self.loss_label = ttk.Label(info, text="損耗%: --", font=("Segoe UI", 22, "bold"))
         self.loss_label.pack(side="left")
         self.detail_label = ttk.Label(info, text="", justify="left")
         self.detail_label.pack(side="left", padx=20)
 
-        # --- 底部: 執行按鈕 + 狀態列 ---
         bottom = ttk.Frame(self, padding=8)
         bottom.pack(fill="x")
         self.run_button = ttk.Button(bottom, text="執行比對 (Run)", command=self._on_run)
@@ -125,49 +152,204 @@ class BladeInspectorGUI(tk.Tk):
         ttk.Label(bottom, textvariable=self.status_var, foreground="#333").pack(side="left", padx=12)
 
     def _file_row(self, parent, label, var, command, row):
-        ttk.Label(parent, text=label, width=20).grid(row=row, column=0, sticky="w")
+        ttk.Label(parent, text=label, width=14).grid(row=row, column=0, sticky="w")
         ttk.Entry(parent, textvariable=var).grid(row=row, column=1, sticky="we", padx=4)
         ttk.Button(parent, text="瀏覽", command=command).grid(row=row, column=2)
 
     # ------------------------------------------------------------------
-    # 輸入: 檔案選取
+    # 影像載入 + SAM2 embedding
     # ------------------------------------------------------------------
-    def _on_pick_golden(self):
+    def _pick_image(self, slot: _ImageSlot):
         path = filedialog.askopenfilename(
-            title="選擇標準品影像",
+            title=f"選擇{slot.label}影像",
             filetypes=[("影像檔", "*.jpg *.jpeg *.png *.bmp"), ("所有檔案", "*.*")],
         )
         if not path:
             return
-        self.golden_path.set(path)
-        self._load_golden_preview(path)
+        try:
+            img = load_image_bgr(path)
+        except Exception as e:
+            messagebox.showerror("錯誤", f"無法讀取影像: {e}")
+            return
 
-    def _on_pick_sample(self):
-        path = filedialog.askopenfilename(
-            title="選擇待測樣品影像",
-            filetypes=[("影像檔", "*.jpg *.jpeg *.png *.bmp"), ("所有檔案", "*.*")],
+        slot.path = path
+        slot.image_bgr = img
+        slot.embedding_ready = False
+        slot.click = None
+        slot.result = None
+        (self.golden_path_var if slot is self.golden else self.sample_path_var).set(path)
+
+        if slot is self.golden:
+            self.roi_rect_original = None
+
+        self.tabs.select(self.golden_tab if slot is self.golden else self.sample_tab)
+        self._render()
+        self._prepare_embedding(slot)
+
+    def _prepare_embedding(self, slot: _ImageSlot):
+        """為指定影像計算 SAM2 embedding (背景執行緒，避免卡住畫面)。"""
+        if self._busy:
+            messagebox.showinfo("請稍候", "另一張影像正在計算中，請稍候再試。")
+            return
+        self._busy = True
+        first = not self.segmenter.is_loaded
+        self.status_var.set(
+            f"正在{'載入 SAM2 模型並' if first else ''}計算{slot.label}影像 embedding，請稍候..."
         )
-        if path:
-            self.sample_path.set(path)
+        threading.Thread(target=self._embed_worker, args=(slot,), daemon=True).start()
 
-    def _on_pick_roi_path(self):
-        path = filedialog.asksaveasfilename(
-            title="ROI 定義檔路徑", defaultextension=".json",
-            filetypes=[("JSON", "*.json")],
+    def _embed_worker(self, slot: _ImageSlot):
+        try:
+            self.segmenter.set_image(slot.image_bgr)
+            self.after(0, self._on_embed_done, slot, None)
+        except Exception as e:
+            self.after(0, self._on_embed_done, slot, e)
+
+    def _on_embed_done(self, slot: _ImageSlot, error):
+        self._busy = False
+        if error is not None:
+            self.status_var.set("SAM2 初始化失敗。")
+            messagebox.showerror("SAM2 初始化失敗", str(error))
+            return
+        slot.embedding_ready = True
+        self.segmenter._current_slot = slot
+        self.status_var.set(
+            f"{slot.label}已就緒 (device={self.segmenter.device})，請左鍵點擊刀片進行分割。"
         )
-        if path:
-            self.roi_path.set(path)
 
-    def _on_pick_out_path(self):
-        path = filedialog.asksaveasfilename(
-            title="輸出圖檔路徑", defaultextension=".png",
-            filetypes=[("PNG", "*.png")],
+    # ------------------------------------------------------------------
+    # 分頁 / 顯示
+    # ------------------------------------------------------------------
+    def _on_tab_change(self, _event=None):
+        self.active = self.golden if self.tabs.index("current") == 0 else self.sample
+        self._render()
+
+    def _render(self):
+        slot = self.active
+        self.canvas.delete("all")
+        self._roi_canvas_id = None
+        if slot.image_bgr is None:
+            self.canvas.config(width=CANVAS_W, height=CANVAS_H)
+            return
+
+        vis = slot.image_bgr.copy()
+        h, w = vis.shape[:2]
+        thickness = max(2, round(w / 400))
+
+        if slot.result is not None:
+            cv2.drawContours(vis, [slot.result.contour_raw], -1, (0, 255, 0), thickness)
+        if slot.click is not None:
+            cv2.circle(vis, slot.click, thickness * 4, (0, 0, 255), -1)
+
+        slot.display_scale = min(CANVAS_W / w, CANVAS_H / h)
+        dw, dh = max(1, int(w * slot.display_scale)), max(1, int(h * slot.display_scale))
+        rgb = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
+        self.photo = ImageTk.PhotoImage(Image.fromarray(rgb).resize((dw, dh), Image.LANCZOS))
+        self.canvas.config(width=dw, height=dh)
+        self.canvas.create_image(0, 0, anchor="nw", image=self.photo)
+
+        if slot is self.golden and self.roi_rect_original is not None:
+            x, y, rw, rh = self.roi_rect_original
+            s = slot.display_scale
+            self._roi_canvas_id = self.canvas.create_rectangle(
+                x * s, y * s, (x + rw) * s, (y + rh) * s, outline="#ffcc00", width=2)
+
+    # ------------------------------------------------------------------
+    # 滑鼠事件
+    # ------------------------------------------------------------------
+    def _to_image_coords(self, event, slot):
+        x = int(event.x / slot.display_scale)
+        y = int(event.y / slot.display_scale)
+        h, w = slot.image_bgr.shape[:2]
+        return max(0, min(w - 1, x)), max(0, min(h - 1, y))
+
+    def _on_press(self, event):
+        slot = self.active
+        if slot.image_bgr is None:
+            return
+        if self.roi_mode.get() and slot is self.golden:
+            self._drag_start = (event.x, event.y)
+            return
+        if not self._ready(slot):
+            return
+        slot.click = self._to_image_coords(event, slot)
+        self._segment(slot)
+
+    def _on_drag(self, event):
+        if self._drag_start is None:
+            return
+        if self._roi_canvas_id is not None:
+            self.canvas.delete(self._roi_canvas_id)
+        x0, y0 = self._drag_start
+        self._roi_canvas_id = self.canvas.create_rectangle(
+            x0, y0, event.x, event.y, outline="#ffcc00", width=2)
+
+    def _on_release(self, event):
+        if self._drag_start is None:
+            return
+        slot = self.golden
+        x0, y0 = self._drag_start
+        self._drag_start = None
+        cx, cy = min(x0, event.x), min(y0, event.y)
+        cw, ch = abs(event.x - x0), abs(event.y - y0)
+        if cw < 5 or ch < 5:
+            self.status_var.set("框選範圍太小，請重新拖曳。")
+            return
+        s = slot.display_scale
+        self.roi_rect_original = (cx / s, cy / s, cw / s, ch / s)
+        self.status_var.set(
+            "已框選 ROI: " + str(tuple(round(v, 1) for v in self.roi_rect_original)))
+
+    def _on_right_click(self, event):
+        """右鍵 = 負向提示點，用來排除選取範圍中多餘的部分。"""
+        slot = self.active
+        if slot.image_bgr is None or slot.click is None or not self._ready(slot):
+            return
+        neg = self._to_image_coords(event, slot)
+        self._segment(slot, negative=[neg])
+
+    def _ready(self, slot) -> bool:
+        if self._busy or not slot.embedding_ready:
+            messagebox.showinfo("請稍候", "SAM2 尚未準備完成，請稍候再點擊。")
+            return False
+        return True
+
+    def _segment(self, slot: _ImageSlot, negative=None):
+        # 兩張影像共用一個 segmenter，切換影像時要重設 embedding
+        if getattr(self.segmenter, "_current_slot", None) is not slot:
+            self.status_var.set(f"切換到{slot.label}影像，重新計算 embedding...")
+            self.update_idletasks()
+            try:
+                self.segmenter.set_image(slot.image_bgr)
+                self.segmenter._current_slot = slot
+            except Exception as e:
+                messagebox.showerror("錯誤", f"切換影像失敗: {e}")
+                return
+        try:
+            slot.result = self.segmenter.segment_from_click(
+                slot.click[0], slot.click[1], negative_points=negative)
+        except Exception as e:
+            self.status_var.set(f"{slot.label}分割失敗: {e}")
+            return
+        self._render()
+        area = cv2.contourArea(slot.result.contour_raw)
+        self.status_var.set(
+            f"{slot.label}分割完成: 輪廓點數={len(slot.result.contour)}, "
+            f"面積={area:.0f}px^2, score={slot.result.score:.4f}"
         )
-        if path:
-            self.out_path.set(path)
 
-    def _on_load_roi(self):
-        path = self.roi_path.get().strip()
+    def _clear_active(self):
+        slot = self.active
+        slot.click = None
+        slot.result = None
+        if slot is self.golden:
+            self.roi_rect_original = None
+        self._render()
+        self.status_var.set(f"已清除{slot.label}的分割結果。")
+
+    # ------------------------------------------------------------------
+    def _load_roi(self):
+        path = self.roi_path_var.get().strip()
         if not path or not os.path.exists(path):
             messagebox.showerror("錯誤", f"找不到 ROI 檔案: {path}")
             return
@@ -176,140 +358,56 @@ class BladeInspectorGUI(tk.Tk):
         except Exception as e:
             messagebox.showerror("錯誤", f"讀取 ROI 失敗: {e}")
             return
-        self._draw_roi_rect_from_original(roi.rect)
-        self.status_var.set(f"已載入 ROI: {path} (矩形 {roi.rect})")
+        self.roi_rect_original = tuple(roi.rect)
+        self.tabs.select(self.golden_tab)
+        self._render()
+        self.status_var.set(f"已載入 ROI: {path}")
 
     # ------------------------------------------------------------------
-    # 標準品畫布: 顯示影像 (含輪廓疊圖) + 滑鼠拖曳選 ROI
-    # ------------------------------------------------------------------
-    def _load_golden_preview(self, path: str):
-        # 注意: 一定要先在「原始解析度」的影像上用 cv2.drawContours 畫輪廓線，
-        # 再整張縮小顯示。若反過來先縮小影像、再把 CHAIN_APPROX_NONE 回傳的
-        # 逐像素密集點直接用 PIL 連線畫上去，會因為多個原始像素被壓縮到同一個
-        # 顯示像素、加上鋸齒走位順序，畫出完全失真的雜訊狀鋸齒線。
-        self.golden_canvas.delete("all")
-        self.roi_rect_canvas_id = None
-        self.roi_rect_original = None
-
-        try:
-            result = extract_contour(path, DEFAULT_CONFIG.preprocess)
-            thickness = max(2, round(result.image.shape[1] / 500))
-            vis_bgr = draw_contour_overlay(result.image, result.contour,
-                                            color=(0, 200, 0), thickness=thickness)
-            base_img = Image.fromarray(cv2.cvtColor(vis_bgr, cv2.COLOR_BGR2RGB))
-            self.status_var.set("已偵測標準品輪廓 (綠線)，請拖曳滑鼠框選比對區域。")
-        except Exception as e:
-            self.status_var.set(f"輪廓擷取失敗 ({e})，仍可直接框選 ROI 矩形。")
-            try:
-                base_img = Image.open(path).convert("RGB")
-            except Exception as e2:
-                messagebox.showerror("錯誤", f"無法讀取影像: {e2}")
-                return
-
-        w, h = base_img.size
-        scale = min(GOLDEN_CANVAS_W / w, GOLDEN_CANVAS_H / h)
-        disp = base_img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
-        self.golden_scale = scale
-
-        self.golden_photo = ImageTk.PhotoImage(disp)
-        self.golden_canvas.create_image(0, 0, anchor="nw", image=self.golden_photo)
-        self.golden_canvas.config(width=disp.width, height=disp.height)
-
-    def _on_canvas_press(self, event):
-        self._drag_start = (event.x, event.y)
-        if self.roi_rect_canvas_id is not None:
-            self.golden_canvas.delete(self.roi_rect_canvas_id)
-            self.roi_rect_canvas_id = None
-
-    def _on_canvas_drag(self, event):
-        if self._drag_start is None:
-            return
-        x0, y0 = self._drag_start
-        if self.roi_rect_canvas_id is not None:
-            self.golden_canvas.delete(self.roi_rect_canvas_id)
-        self.roi_rect_canvas_id = self.golden_canvas.create_rectangle(
-            x0, y0, event.x, event.y, outline="#ffcc00", width=2,
-        )
-
-    def _on_canvas_release(self, event):
-        if self._drag_start is None or self.golden_scale <= 0:
-            return
-        x0, y0 = self._drag_start
-        x1, y1 = event.x, event.y
-        self._drag_start = None
-
-        cx, cy = min(x0, x1), min(y0, y1)
-        cw, ch = abs(x1 - x0), abs(y1 - y0)
-        if cw < 4 or ch < 4:
-            self.status_var.set("框選範圍太小，請重新拖曳一個矩形。")
-            return
-
-        # 轉換回標準品原始影像像素座標
-        s = self.golden_scale
-        self.roi_rect_original = (cx / s, cy / s, cw / s, ch / s)
-        self.status_var.set(f"已框選 ROI (原始像素座標): {tuple(round(v, 1) for v in self.roi_rect_original)}")
-
-    def _draw_roi_rect_from_original(self, rect):
-        x, y, w, h = rect
-        s = self.golden_scale
-        if self.roi_rect_canvas_id is not None:
-            self.golden_canvas.delete(self.roi_rect_canvas_id)
-        self.roi_rect_canvas_id = self.golden_canvas.create_rectangle(
-            x * s, y * s, (x + w) * s, (y + h) * s, outline="#ffcc00", width=2,
-        )
-        self.roi_rect_original = (x, y, w, h)
-
-    # ------------------------------------------------------------------
-    # 輸出: 執行比對 pipeline，並把結果顯示回畫面
+    # 執行完整比對
     # ------------------------------------------------------------------
     def _on_run(self):
         if self._running:
             return
-
-        golden = self.golden_path.get().strip()
-        sample = self.sample_path.get().strip()
-        roi_path = self.roi_path.get().strip() or None
-        out_path = self.out_path.get().strip() or "output/result.png"
-        method = self.method_var.get()
-
-        if not golden or not os.path.exists(golden):
-            messagebox.showerror("錯誤", "請先選擇有效的標準品影像。")
+        if self.golden.path is None or self.sample.path is None:
+            messagebox.showerror("錯誤", "請先選擇標準品與樣品影像。")
             return
-        if not sample or not os.path.exists(sample):
-            messagebox.showerror("錯誤", "請先選擇有效的待測樣品影像。")
+        if self.golden.click is None or self.sample.click is None:
+            messagebox.showerror(
+                "錯誤", "請先在「標準品」與「樣品」兩個分頁各點擊一次刀片完成分割。")
             return
 
-        roi_ready = bool(roi_path and os.path.exists(roi_path)) or self.roi_rect_original is not None
+        roi_path = self.roi_path_var.get().strip() or None
+        roi_ready = (roi_path and os.path.exists(roi_path)) or self.roi_rect_original is not None
         if not roi_ready:
-            messagebox.showerror("錯誤", "請先在標準品畫面上拖曳框選一個 ROI 矩形，或載入既有 ROI 定義檔。")
+            messagebox.showerror(
+                "錯誤", "請先勾選「框選 ROI 模式」並在標準品上拖曳框出比對區域，或載入既有 ROI。")
             return
 
         self._running = True
         self.run_button.config(state="disabled")
-        self.status_var.set("執行中，請稍候 (對齊 + 缺陷偵測 + 損耗計算)...")
+        self.status_var.set("執行中 (SAM2 分割 + 對齊 + 缺陷偵測)，請稍候...")
+        threading.Thread(target=self._run_worker, args=(
+            self.golden.path, self.sample.path, roi_path, self.roi_rect_original,
+            self.method_var.get(), self.out_path_var.get().strip() or "output/result.png",
+            self.golden.click, self.sample.click,
+        ), daemon=True).start()
 
-        thread = threading.Thread(
-            target=self._run_pipeline_worker,
-            args=(golden, sample, roi_path, self.roi_rect_original, method, out_path),
-            daemon=True,
-        )
-        thread.start()
-
-    def _run_pipeline_worker(self, golden, sample, roi_path, roi_rect, method, out_path):
+    def _run_worker(self, golden, sample, roi_path, roi_rect, method, out_path, gclick, sclick):
         try:
             summary = run_pipeline(
                 golden_path=golden, sample_path=sample, roi_path=roi_path,
                 roi_rect=roi_rect, method=method, out_path=out_path,
+                segmenter="sam2", golden_click=gclick, sample_click=sclick,
             )
-            self.after(0, self._on_run_success, summary)
+            self.after(0, self._on_run_ok, summary)
         except Exception as e:
-            self.after(0, self._on_run_error, e)
+            self.after(0, self._on_run_err, e)
 
-    def _on_run_success(self, summary: dict):
+    def _on_run_ok(self, summary: dict):
         self._running = False
         self.run_button.config(state="normal")
         self.status_var.set("比對完成。")
-
         self.loss_label.config(text=f"損耗%: {summary['loss_percent']:.2f}%")
         self.detail_label.config(text=(
             f"對齊方法: {summary['alignment_method']}  (殘差 {summary['alignment_residual_px']:.2f}px)\n"
@@ -317,19 +415,30 @@ class BladeInspectorGUI(tk.Tk):
             f"偏差面積: {summary['total_defect_area_px2']:.1f} px^2\n"
             f"ROI 弧長: {summary['roi_arclength_px']:.1f} px"
         ))
-
         try:
-            _, disp, _ = load_fitted(summary["visualization"], RESULT_CANVAS_W, RESULT_CANVAS_H)
+            img = Image.open(summary["visualization"]).convert("RGB")
+            w, h = img.size
+            s = min(RESULT_CANVAS_W / w, RESULT_CANVAS_H / h)
+            disp = img.resize((max(1, int(w * s)), max(1, int(h * s))), Image.LANCZOS)
             self.result_photo = ImageTk.PhotoImage(disp)
             self.result_canvas.delete("all")
             self.result_canvas.create_image(0, 0, anchor="nw", image=self.result_photo)
         except Exception:
             pass
 
-    def _on_run_error(self, error: Exception):
+        # 對齊殘差過大時提醒使用者，避免把「分割到錯物體」的結果誤當成真實損耗
+        if summary["alignment_residual_px"] > 30:
+            messagebox.showwarning(
+                "對齊殘差偏大",
+                f"對齊殘差 {summary['alignment_residual_px']:.1f}px 偏大，"
+                "損耗% 可能不可信。\n常見原因: 兩張圖分割到的不是同一個物體，"
+                "或拍攝角度差異過大。\n請確認兩張圖的綠色輪廓都正確框住刀片。"
+            )
+
+    def _on_run_err(self, error: Exception):
         self._running = False
         self.run_button.config(state="normal")
-        self.status_var.set("執行失敗，請見錯誤訊息。")
+        self.status_var.set("執行失敗。")
         messagebox.showerror("執行失敗", str(error))
 
 

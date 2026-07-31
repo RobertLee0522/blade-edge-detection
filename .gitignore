@@ -28,6 +28,13 @@ roi_defs/*
 !test_data/.gitkeep
 !roi_defs/.gitkeep
 
+# ---- 模型權重 (SAM2 checkpoint 約 900MB，絕不進版控) ----
+*.pt
+*.pth
+*.onnx
+*.safetensors
+checkpoints/
+
 # ---- 影像與媒體檔案 (輸入照片/生成圖檔，屬於非程式碼二進位資料) ----
 *.jpg
 *.jpeg

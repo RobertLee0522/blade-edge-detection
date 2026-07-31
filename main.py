@@ -2,7 +2,9 @@
 陶瓷刀刃缺角/裂痕影像比對檢測 -- 單檔案整合版。
 
 輸入「標準品」與「待測樣品」兩張影像，依序完成:
-  1. 前處理與輪廓擷取 (背景去除 + findContours)
+  1. 分割與輪廓擷取
+       - 真實照片: 用 SAM2 點擊式分割 (見 sam2_segment.py)
+       - 合成測試圖/乾淨單色背景: 用本檔模組1 的灰階閾值分割
   2. ROI 選取 (讀取既有定義 / 指定矩形 / 互動式框選)
   3. 影像對齊 (ORB+RANSAC 與 PCA+ICP 兩種方法，自動比較選優)
   4. 缺陷偵測 (僅用輪廓幾何座標偏差，不看像素顏色/亮度，自動排除表面汙漬)
@@ -10,10 +12,17 @@
 
 所有關鍵參數集中在最上方的 Config 區塊，方便之後用真實刀片照片反覆調校。
 
-用法:
+用法 (真實照片，SAM2 分割 -- 需在 sam2 conda 環境下執行):
     python main.py --golden golden.jpg --sample sample.jpg \
+        --golden-click 604,1612 \
         --roi roi_defs/blade_roi.json --roi-rect 100,50,80,200 \
-        --method auto --out output/result.png
+        --out output/result.png
+
+    --golden-click 是「點在待測物體上」的座標，可先用 sam2_tool.py 互動式確認。
+
+用法 (合成測試圖，不需要 GPU/SAM2):
+    python main.py --golden a.png --sample b.png --segmenter threshold \
+        --roi-rect 100,50,80,200
 """
 
 from __future__ import annotations
@@ -254,7 +263,12 @@ def roi_index_slice(n_points: int, start_idx: int, end_idx: int):
 
 
 # =============================================================================
-# 3. 模組 1: 影像前處理與輪廓擷取
+# 3. 模組 1: 影像前處理與輪廓擷取 (灰階閾值分割)
+#
+# 注意: 真實照片請改用 SAM2 分割 (sam2_segment.py)。這裡的閾值分割只適用於
+# 「背景單一均勻、與待測物體有明顯亮度對比」的情況 (例如 synthetic_data.py
+# 產生的合成測試圖)，實測在真實照片上無法把陶瓷片與金屬治具乾淨分離。
+# 保留它是為了讓 test_pipeline.py 的幾何驗收測試能在沒有 GPU/SAM2 的環境跑。
 # =============================================================================
 
 @dataclass
@@ -978,14 +992,64 @@ def parse_rect(s: str):
     return tuple(parts)
 
 
-def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
-                  roi_rect=None, method: str = "auto", out_path: str = "output/result.png",
-                  cfg: Config = None, title_prefix: str = ""):
-    """一次跑完前處理 -> ROI -> 對齊 -> 缺陷偵測 -> 損耗% -> 視覺化。"""
+def segment_images(golden_path: str, sample_path: str, segmenter: str = "sam2",
+                    golden_click=None, sample_click=None, cfg: Config = None):
+    """
+    取得標準品與樣品的輪廓。
+
+    segmenter="sam2" (預設，真實照片用):
+        用 SAM2 點擊式分割。需要提供 golden_click / sample_click 座標 (x, y)，
+        代表「點在待測物體上的位置」。若只提供 golden_click，樣品會沿用同一個
+        座標 (固定治具拍攝時兩張圖的物體位置大致相同)。
+
+    segmenter="threshold" (僅供合成測試圖 / 乾淨單色背景使用):
+        用模組1 的灰階閾值分割，不需要 GPU 與 SAM2 環境。
+    """
     cfg = cfg or DEFAULT_CONFIG
 
-    golden = extract_contour(golden_path, cfg.preprocess)
-    sample = extract_contour(sample_path, cfg.preprocess)
+    if segmenter == "threshold":
+        return (extract_contour(golden_path, cfg.preprocess),
+                extract_contour(sample_path, cfg.preprocess))
+
+    if segmenter != "sam2":
+        raise ValueError(f"未知的 segmenter: {segmenter} (可用: sam2 / threshold)")
+
+    if golden_click is None:
+        raise ValueError(
+            "使用 SAM2 分割時必須提供 --golden-click x,y (點在待測物體上的位置)。"
+            "可以先用 sam2_tool.py 互動式確認要點哪裡。"
+        )
+    if sample_click is None:
+        sample_click = golden_click
+
+    from sam2_segment import get_shared_segmenter, load_image_bgr
+
+    seg = get_shared_segmenter()
+    print(f"[SAM2] device={seg.device}, checkpoint={os.path.basename(seg.checkpoint)}")
+
+    results = []
+    for path, click in ((golden_path, golden_click), (sample_path, sample_click)):
+        image = load_image_bgr(path)
+        seg.set_image(image)
+        r = seg.segment_from_click(int(click[0]), int(click[1]))
+        print(f"[SAM2] {os.path.basename(path)}: 點擊 ({int(click[0])},{int(click[1])}) -> "
+              f"輪廓點數={len(r.contour)}, score={r.score:.4f}")
+        results.append(r)
+
+    return results[0], results[1]
+
+
+def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
+                  roi_rect=None, method: str = "auto", out_path: str = "output/result.png",
+                  cfg: Config = None, title_prefix: str = "",
+                  segmenter: str = "sam2", golden_click=None, sample_click=None):
+    """一次跑完分割 -> ROI -> 對齊 -> 缺陷偵測 -> 損耗% -> 視覺化。"""
+    cfg = cfg or DEFAULT_CONFIG
+
+    golden, sample = segment_images(
+        golden_path, sample_path, segmenter=segmenter,
+        golden_click=golden_click, sample_click=sample_click, cfg=cfg,
+    )
 
     if roi_path and os.path.exists(roi_path):
         roi = RoiDefinition.from_json(roi_path)
@@ -1040,10 +1104,23 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
     return summary
 
 
+def parse_point(s: str):
+    parts = [float(p) for p in s.split(",")]
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError("點擊座標需要 2 個以逗號分隔的數值: x,y")
+    return tuple(parts)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="陶瓷刀刃缺角/裂痕影像比對檢測 (單檔案版)")
+    parser = argparse.ArgumentParser(description="陶瓷刀刃缺角/裂痕影像比對檢測 (SAM2 分割版)")
     parser.add_argument("--golden", required=True, help="標準品影像路徑")
     parser.add_argument("--sample", required=True, help="待測樣品影像路徑")
+    parser.add_argument("--segmenter", choices=["sam2", "threshold"], default="sam2",
+                         help="分割方式: sam2 (預設，真實照片) / threshold (合成圖或乾淨單色背景)")
+    parser.add_argument("--golden-click", type=parse_point, default=None,
+                         help="SAM2 分割用: 在標準品影像上點擊物體的座標 x,y")
+    parser.add_argument("--sample-click", type=parse_point, default=None,
+                         help="SAM2 分割用: 在樣品影像上點擊物體的座標 x,y (省略則沿用 --golden-click)")
     parser.add_argument("--roi", default=None, help="ROI 定義 json 路徑 (讀取或儲存)")
     parser.add_argument("--roi-rect", type=parse_rect, default=None,
                          help="以 x,y,w,h 直接定義 ROI 矩形 (跳過互動式選取)")
@@ -1054,7 +1131,8 @@ def main():
 
     summary = run_pipeline(
         args.golden, args.sample, roi_path=args.roi, roi_rect=args.roi_rect,
-        method=args.method, out_path=args.out,
+        method=args.method, out_path=args.out, segmenter=args.segmenter,
+        golden_click=args.golden_click, sample_click=args.sample_click,
     )
 
     print("\n=== 結果摘要 ===")

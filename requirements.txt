@@ -1,4 +1,19 @@
+# 本專案的分割功能依賴 SAM2，必須在專屬環境下執行 (見 README「環境需求」)。
+# 建議直接使用既有的 sam2 conda 環境，而不是用這個檔案重新安裝。
+#
+# 環境重建參考 (需搭配 NVIDIA GPU 與對應的 CUDA 版本):
+#   conda create -n sam2 python=3.10
+#   conda activate sam2
+#   pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu121
+#   git clone https://github.com/facebookresearch/sam2.git && cd sam2 && pip install -e .
+#   # 下載 sam2.1_hiera_large.pt 權重到 checkpoints/
+
 opencv-python>=4.8
 numpy>=1.24
 matplotlib>=3.7
 Pillow>=9.0
+
+# 以下由 sam2 環境提供，這裡列出僅供參考 (版本需與 CUDA 相容)
+# torch>=2.5.1
+# torchvision>=0.20.1
+# sam2  (從 https://github.com/facebookresearch/sam2 以 pip install -e . 安裝)

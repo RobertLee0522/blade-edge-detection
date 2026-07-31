@@ -29,6 +29,9 @@ def _run_case(name, golden, sample, roi_rect, roi_path):
         golden_path=golden, sample_path=sample, roi_path=roi_path,
         roi_rect=roi_rect, method="auto", out_path=out_path,
         title_prefix=f"[{name}] ",
+        # 這些是合成測試圖 (單色背景 + 高對比)，用閾值分割即可，
+        # 讓驗收測試不需要 GPU/SAM2 環境也能跑。真實照片請用 SAM2 分割。
+        segmenter="threshold",
     )
     return summary
 

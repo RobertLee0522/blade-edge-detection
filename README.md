@@ -27,7 +27,9 @@ main.py                   核心系統 (單檔案):
                             7. 模組5 損耗% 計算 + 視覺化
                             8. run_pipeline() 整合流程 + CLI 入口
 gui.py                    桌面 GUI (Tkinter)，包裝 main.run_pipeline() 提供輸入/輸出操作介面
-run_gui.bat               Windows 一鍵啟動腳本 (雙擊即可開啟 GUI)
+contour_tool.py           輪廓框線圖工具 (pipeline 第一步): 單張影像即時調參數看輪廓結果
+run_gui.bat               Windows 一鍵啟動腳本 (雙擊即可開啟比對 GUI)
+run_contour_tool.bat      Windows 一鍵啟動腳本 (雙擊即可開啟輪廓框線圖工具)
 synthetic_data.py        合成測試圖產生器 (無真實刀片照片時的驗證資料)
 test_pipeline.py          驗收測試腳本 (呼叫 main.run_pipeline，對應專案 4 項驗收標準)
 roi_defs/                 ROI 定義 json 輸出目錄
@@ -50,7 +52,24 @@ python test_pipeline.py
 3. 檢查 6 項判定 (對應專案的 4 項驗收標準，其中標準4拆成 identical/chipped/stained
    三種微擾情境驗證)，全部通過會印出「全部通過」。
 
-## 桌面 GUI (輸入/輸出操作介面)
+## 輪廓框線圖工具 (pipeline 第一步，先驗證輪廓擷取)
+
+在做 ROI/對齊/比對之前，先用這個工具確認「輪廓擷取」這一步在實際照片上準不準:
+
+```bash
+python contour_tool.py
+```
+
+Windows 使用者可雙擊 `run_contour_tool.bat` 一鍵啟動。選一張影像後會即時顯示
+偵測到的輪廓框線 (綠線)，並提供二值化方法、明暗極性 (`invert_binary`)、模糊/
+形態學核大小、最小輪廓面積等參數即時調整，方便針對實際拍攝環境校正。可另存
+框線圖結果。
+
+> 實測發現：目前的真實照片背景並非單一均勻底色 (一側是白牆紋理、一側是深色
+> 物體)，單純灰階二值化只能正確框出物體對著白牆的邊，物體與深色背景交界處
+> 無法乾淨分離——這是預期中的限制，要更精準需要下一步的顏色分割/背景分離。
+
+## 桌面 GUI (輸入/輸出操作介面，完整比對流程)
 
 ```bash
 python gui.py

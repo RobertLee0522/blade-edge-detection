@@ -19,11 +19,12 @@ import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-from PIL import Image, ImageTk, ImageDraw
+import cv2
+from PIL import Image, ImageTk
 
 from main import (
-    DEFAULT_CONFIG, extract_contour, create_roi_from_rect, RoiDefinition,
-    run_pipeline,
+    DEFAULT_CONFIG, extract_contour, draw_contour_overlay, create_roi_from_rect,
+    RoiDefinition, run_pipeline,
 )
 
 GOLDEN_CANVAS_W, GOLDEN_CANVAS_H = 620, 380
@@ -182,26 +183,33 @@ class BladeInspectorGUI(tk.Tk):
     # 標準品畫布: 顯示影像 (含輪廓疊圖) + 滑鼠拖曳選 ROI
     # ------------------------------------------------------------------
     def _load_golden_preview(self, path: str):
+        # 注意: 一定要先在「原始解析度」的影像上用 cv2.drawContours 畫輪廓線，
+        # 再整張縮小顯示。若反過來先縮小影像、再把 CHAIN_APPROX_NONE 回傳的
+        # 逐像素密集點直接用 PIL 連線畫上去，會因為多個原始像素被壓縮到同一個
+        # 顯示像素、加上鋸齒走位順序，畫出完全失真的雜訊狀鋸齒線。
         self.golden_canvas.delete("all")
         self.roi_rect_canvas_id = None
         self.roi_rect_original = None
 
         try:
-            orig, disp, scale = load_fitted(path, GOLDEN_CANVAS_W, GOLDEN_CANVAS_H)
-        except Exception as e:
-            messagebox.showerror("錯誤", f"無法讀取影像: {e}")
-            return
-        self.golden_scale = scale
-
-        try:
             result = extract_contour(path, DEFAULT_CONFIG.preprocess)
-            draw = ImageDraw.Draw(disp)
-            pts = [(x * scale, y * scale) for x, y in result.contour.reshape(-1, 2)]
-            if len(pts) >= 2:
-                draw.line(pts + [pts[0]], fill=(0, 200, 0), width=2)
+            thickness = max(2, round(result.image.shape[1] / 500))
+            vis_bgr = draw_contour_overlay(result.image, result.contour,
+                                            color=(0, 200, 0), thickness=thickness)
+            base_img = Image.fromarray(cv2.cvtColor(vis_bgr, cv2.COLOR_BGR2RGB))
             self.status_var.set("已偵測標準品輪廓 (綠線)，請拖曳滑鼠框選比對區域。")
         except Exception as e:
             self.status_var.set(f"輪廓擷取失敗 ({e})，仍可直接框選 ROI 矩形。")
+            try:
+                base_img = Image.open(path).convert("RGB")
+            except Exception as e2:
+                messagebox.showerror("錯誤", f"無法讀取影像: {e2}")
+                return
+
+        w, h = base_img.size
+        scale = min(GOLDEN_CANVAS_W / w, GOLDEN_CANVAS_H / h)
+        disp = base_img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+        self.golden_scale = scale
 
         self.golden_photo = ImageTk.PhotoImage(disp)
         self.golden_canvas.create_image(0, 0, anchor="nw", image=self.golden_photo)

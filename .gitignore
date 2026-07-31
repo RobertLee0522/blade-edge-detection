@@ -1,0 +1,40 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# ---- 虛擬環境 ----
+venv/
+.venv/
+env/
+ENV/
+
+# ---- IDE / 作業系統 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- 程式產生的輸出/暫存資料 (可由程式重新產生，不利於版本管理) ----
+# 保留資料夾本身 (靠 .gitkeep)，但忽略裡面所有產生出來的檔案
+output/*
+test_data/*
+roi_defs/*
+!output/.gitkeep
+!test_data/.gitkeep
+!roi_defs/.gitkeep
+
+# ---- 影像與媒體檔案 (輸入照片/生成圖檔，屬於非程式碼二進位資料) ----
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.tif
+*.tiff
+*.gif
+*.heic
+*.webp

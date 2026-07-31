@@ -28,8 +28,11 @@ main.py                   核心系統 (單檔案):
                             8. run_pipeline() 整合流程 + CLI 入口
 gui.py                    桌面 GUI (Tkinter)，包裝 main.run_pipeline() 提供輸入/輸出操作介面
 contour_tool.py           輪廓框線圖工具 (pipeline 第一步): 單張影像即時調參數看輪廓結果
+interactive_segment.py   點擊式互動分割核心邏輯 (mean-shift + flood fill + 可選 GrabCut)
+segment_click_tool.py    點擊式互動分割工具: 點一下選出要辨識的區域 (背景不均勻時用這個)
 run_gui.bat               Windows 一鍵啟動腳本 (雙擊即可開啟比對 GUI)
 run_contour_tool.bat      Windows 一鍵啟動腳本 (雙擊即可開啟輪廓框線圖工具)
+run_segment_tool.bat      Windows 一鍵啟動腳本 (雙擊即可開啟點擊式分割工具)
 synthetic_data.py        合成測試圖產生器 (無真實刀片照片時的驗證資料)
 test_pipeline.py          驗收測試腳本 (呼叫 main.run_pipeline，對應專案 4 項驗收標準)
 roi_defs/                 ROI 定義 json 輸出目錄
@@ -67,7 +70,26 @@ Windows 使用者可雙擊 `run_contour_tool.bat` 一鍵啟動。選一張影像
 
 > 實測發現：目前的真實照片背景並非單一均勻底色 (一側是白牆紋理、一側是深色
 > 物體)，單純灰階二值化只能正確框出物體對著白牆的邊，物體與深色背景交界處
-> 無法乾淨分離——這是預期中的限制，要更精準需要下一步的顏色分割/背景分離。
+> 無法乾淨分離——這時請改用下面的「點擊式互動分割工具」。
+
+## 點擊式互動分割工具 (背景不均勻、需要手動點選目標區域時用)
+
+效果類似 SAM「點一下選出區域」，但不需要模型/GPU，用傳統影像處理實作:
+先用 mean-shift 濾波把整張影像攤平成大片近似單一顏色的區塊，使用者點擊
+目標物體後，從該點做 flood fill 抓出顏色相近且相連的區域，畫出輪廓框線。
+特別適合「待測物體顏色與背景/其他物體有明顯色相差異」的情況 (例如米色陶瓷
+片 vs 灰階金屬治具/牆面)。
+
+```bash
+python segment_click_tool.py
+```
+
+Windows 使用者可雙擊 `run_segment_tool.bat` 一鍵啟動。選好影像後，工具會
+在背景計算 mean-shift 底圖 (約 3~6 秒，視影像大小)，完成後直接點擊畫面中
+要辨識瑕疵的區域即可看到綠色輪廓框線與面積數字。可調整「顏色容忍度」
+(選太大/太小時) 或勾選「GrabCut 細修邊界」(較慢但邊界更貼合) 後重新點擊。
+核心邏輯在 [interactive_segment.py](interactive_segment.py)，回傳結構與
+`main.py` 的 `extract_contour()` 相容，之後可直接接上 ROI/對齊/缺陷偵測流程。
 
 ## 桌面 GUI (輸入/輸出操作介面，完整比對流程)
 

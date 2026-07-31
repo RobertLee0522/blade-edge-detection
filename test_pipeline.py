@@ -18,9 +18,11 @@ from main import run_pipeline
 DATA_DIR = "test_data"
 OUT_DIR = "output"
 
-# 判定門檻 (原型階段的合理容忍值，之後可依真實照片校正)
-NEAR_ZERO_THRESHOLD = 1.0     # 損耗% 應低於此值才算「接近 0%」
-DEFECT_MIN_THRESHOLD = 2.0    # 損耗% 應高於此值才算「反映出合理缺陷數值」
+# 判定門檻。
+# 損耗% 現在的定義是「缺損面積 / 標準品輪廓總面積」，合成缺角是半徑 22px 的半圓
+# (約 760px²) 對上約 90500px² 的刀身，理論值約 0.4%，所以缺陷門檻設在 0.15%。
+NEAR_ZERO_THRESHOLD = 0.05    # 損耗% 應低於此值才算「接近 0%」
+DEFECT_MIN_THRESHOLD = 0.15   # 損耗% 應高於此值才算「反映出合理缺陷數值」
 
 
 def _run_case(name, golden, sample, roi_rect, roi_path):

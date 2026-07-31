@@ -8,7 +8,7 @@
   2. ROI 選取 (讀取既有定義 / 指定矩形 / 互動式框選)
   3. 影像對齊 (ORB+RANSAC 與 PCA+ICP 兩種方法，自動比較選優)
   4. 缺陷偵測 (僅用輪廓幾何座標偏差，不看像素顏色/亮度，自動排除表面汙漬)
-  5. 損耗百分比計算與 matplotlib 視覺化疊圖
+  5. 損耗百分比計算，並直接在樣品原始照片上圈出缺陷位置
 
 所有關鍵參數集中在最上方的 Config 區塊，方便之後用真實刀片照片反覆調校。
 
@@ -35,10 +35,6 @@ from typing import List, Optional
 
 import cv2
 import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.patches import Rectangle
 
 
 # =============================================================================
@@ -79,15 +75,36 @@ class AlignmentConfig:
 @dataclass
 class DefectDetectionConfig:
     smoothing_window: int = 15                # 偏差平滑用的移動平均窗口 (取樣點數)
-    min_deviation_px: float = 3.0              # 判定為缺陷的最小幾何偏差 (像素)
     min_defect_length_points: int = 6          # 判定為缺陷區段的最小長度 (取樣點數)
     nearest_point_search_window: int = 80      # 對應點搜尋窗口 (前後各多少點)
+
+    # 沿法向量射線探測的最大距離 (像素)。大於此值的缺口會被截斷，
+    # 應設得比預期最大缺角深度更大。
+    max_probe_px: float = 250.0
+    # 射線探測的步長 (像素)，越小越精準但越慢
+    probe_step_px: float = 0.5
+
+    # --- 缺陷門檻: 取「絕對下限」與「雜訊推估值」兩者較大者 ---
+    # 絕對下限 (像素)，避免雜訊極小時門檻低到不合理
+    min_deviation_px: float = 3.0
+    # 雜訊門檻 = noise_sigma_k * 雜訊標準差。
+    # 雜訊標準差怎麼來: 材料只會變少不會變多，所以「負偏差(樣品比標準品外凸)」
+    # 在物理上不可能是真缺陷，必定是分割/對齊誤差。直接拿負偏差那半邊的分布
+    # 反推雜訊大小，就得到一個由資料自己決定、不需人工猜的門檻。
+    noise_sigma_k: float = 3.0
+    # 若最終門檻仍低於「對齊殘差 * 此倍率」，就再往上提 (對齊誤差是偏差的下限)
+    residual_guard_k: float = 1.0
 
 
 @dataclass
 class EvaluationConfig:
-    method: str = "area"                       # "area" 或 "length"
-    reference_depth_px: float = 40.0           # "area" 法用的基準深度 (像素)
+    # "contour_area" (預設): 缺損面積 / 標準品輪廓總面積 * 100
+    #     -> 物理意義明確「這片刀比標準品少了百分之幾的材料」，沒有任何假設常數
+    # "length":       缺陷弧長 / ROI 弧長 * 100  -> 這段邊緣有多少比例受損
+    # "depth_band":   缺損面積 / (ROI 弧長 * reference_depth_px) * 100
+    #                 -> 舊版定義，需自行指定基準深度，保留供相容/校正比較
+    method: str = "contour_area"
+    reference_depth_px: float = 40.0           # 僅 method="depth_band" 時使用
 
 
 @dataclass
@@ -191,8 +208,16 @@ def canonical_resample(points: np.ndarray, n_points: int, centroid: np.ndarray =
     return resampled, centroid
 
 
-def compute_tangents_normals(points: np.ndarray):
-    """計算封閉輪廓 (CCW) 每個點的單位切線與單位外法向量 (校正後保證指向外側)。"""
+def compute_tangents_normals(points: np.ndarray, probe_px: float = 3.0):
+    """
+    計算封閉輪廓每個點的單位切線與單位外法向量。
+
+    外法向量方向的判定用「多邊形本身」而不是形心:
+    形心法 (法向量必須指向遠離形心) 只對凸形正確; 這片刀有很深的波浪凹槽，
+    凹陷處的真實外法向量其實是朝向形心的，用形心法會整段判反。
+    改成把輪廓柵格化後，實際往法向量方向試走一小段，
+    有離開實心區才是「外側」，凹凸皆正確。
+    """
     prev_pts = np.roll(points, 1, axis=0)
     next_pts = np.roll(points, -1, axis=0)
     tangents = next_pts - prev_pts
@@ -202,10 +227,24 @@ def compute_tangents_normals(points: np.ndarray):
 
     normals = np.stack([tangents[:, 1], -tangents[:, 0]], axis=1)
 
-    centroid = points.mean(axis=0)
-    outward = points - centroid
-    dot = np.sum(normals * outward, axis=1)
-    normals[dot < 0] *= -1.0
+    pad = int(probe_px) + 4
+    x0, y0 = np.floor(points.min(axis=0)).astype(int) - pad
+    x1, y1 = np.ceil(points.max(axis=0)).astype(int) + pad
+    W, H = int(x1 - x0), int(y1 - y0)
+    if W > 0 and H > 0:
+        mask = np.zeros((H, W), np.uint8)
+        poly = (points - [x0, y0]).round().astype(np.int32)
+        cv2.fillPoly(mask, [poly.reshape(-1, 1, 2)], 255)
+
+        test = points + normals * probe_px - [x0, y0]
+        tx = np.clip(np.round(test[:, 0]).astype(np.int32), 0, W - 1)
+        ty = np.clip(np.round(test[:, 1]).astype(np.int32), 0, H - 1)
+        still_inside = mask[ty, tx] > 0      # 往「外」走卻還在裡面 -> 方向反了
+        normals[still_inside] *= -1.0
+    else:
+        centroid = points.mean(axis=0)
+        dot = np.sum(normals * (points - centroid), axis=1)
+        normals[dot < 0] *= -1.0
 
     return tangents, normals
 
@@ -758,6 +797,52 @@ def align_pca_icp(sample_contour: np.ndarray, golden_contour: np.ndarray,
     return AlignmentResult("pca_icp", M, final_residual, True, {"iterations": iterations_run})
 
 
+def refine_alignment_excluding_defects(sample_contour: np.ndarray, golden_contour: np.ndarray,
+                                        M: np.ndarray, cfg: AlignmentConfig = None,
+                                        n_points: int = 1000, sigma_k: float = 2.5,
+                                        max_rounds: int = 2):
+    """
+    穩健化對齊: 缺角區域會把 ICP 拉歪 (缺角越大偏差越嚴重，誤差還會攤到其他部位)。
+
+    作法: 用目前的轉換算出各點距離 -> 把明顯偏離的點視為「缺陷區」剔除 ->
+    只用剩下的正常區域重新估計轉換。重複幾輪。
+
+    回傳 (refined_M, refined_residual)
+    """
+    cfg = cfg or DEFAULT_CONFIG.alignment
+
+    golden_rs = resample_plain(golden_contour, n_points)
+    sample_rs = resample_plain(sample_contour, n_points)
+
+    best_M = M
+    best_res = _residual_after_transform(sample_contour, golden_contour, M, n_points)
+
+    for _ in range(max_rounds):
+        transformed = transform_points(sample_rs, best_M)
+        idx, dist = nearest_points_bruteforce(transformed, golden_rs)
+
+        med = float(np.median(dist))
+        mad = float(np.median(np.abs(dist - med))) * 1.4826    # 穩健標準差
+        if mad < 1e-6:
+            break
+        keep = dist < (med + sigma_k * mad)
+        if keep.sum() < max(20, 0.5 * len(dist)):
+            break   # 剔除太多就不可信，維持原轉換
+
+        M_new = umeyama_similarity(sample_rs[keep], golden_rs[idx[keep]], with_scale=True)
+        res_new = _residual_after_transform(sample_contour, golden_contour, M_new, n_points)
+
+        # 只在「正常區域」的擬合確實變好時才接受
+        t2 = transform_points(sample_rs, M_new)
+        _, d2 = nearest_points_bruteforce(t2, golden_rs)
+        if np.mean(d2[keep]) < np.mean(dist[keep]) - 1e-6:
+            best_M, best_res = M_new, res_new
+        else:
+            break
+
+    return best_M, best_res
+
+
 def compare_and_align(sample_gray: np.ndarray, golden_gray: np.ndarray,
                        sample_mask: np.ndarray, golden_mask: np.ndarray,
                        sample_contour: np.ndarray, golden_contour: np.ndarray,
@@ -819,6 +904,9 @@ class DefectResult:
     deviation_smoothed: np.ndarray
     ds_px: float
     defect_segments: List[DefectSegment] = field(default_factory=list)
+    noise_sigma_px: float = 0.0        # 由負偏差推估的雜訊標準差
+    threshold_px: float = 0.0          # 實際採用的缺陷判定門檻
+    golden_area_px2: float = 0.0       # 標準品輪廓總面積 (損耗% 的分母)
 
     @property
     def total_defect_area_px2(self) -> float:
@@ -833,15 +921,89 @@ class DefectResult:
         return self.ds_px * len(self.roi_indices)
 
 
+def _probe_depth_along_normals(golden_pts: np.ndarray, normals: np.ndarray,
+                                sample_contour: np.ndarray,
+                                cfg: DefectDetectionConfig):
+    """
+    從每個標準品輪廓點沿法向量射線量測樣品邊緣的垂直位移。
+
+    作法: 把樣品輪廓柵格化成實心遮罩，然後從標準品點出發
+      - 若該點已在樣品內 -> 沿「外」法線走到離開樣品，走過的距離記為負 (樣品外凸)
+      - 若該點在樣品外   -> 沿「內」法線走到進入樣品，走過的距離記為正 (材料缺損)
+
+    回傳 (deviation, hit_points)，deviation 正值代表缺損。
+    """
+    golden_pts = np.asarray(golden_pts, dtype=np.float64)
+    sample_contour = np.asarray(sample_contour, dtype=np.float64)
+
+    # 建立涵蓋兩者的座標框 (含邊界餘裕)
+    pad = int(cfg.max_probe_px) + 8
+    all_pts = np.vstack([golden_pts, sample_contour])
+    x0, y0 = np.floor(all_pts.min(axis=0)).astype(int) - pad
+    x1, y1 = np.ceil(all_pts.max(axis=0)).astype(int) + pad
+    W, H = int(x1 - x0), int(y1 - y0)
+
+    mask = np.zeros((H, W), np.uint8)
+    poly = (sample_contour - [x0, y0]).round().astype(np.int32)
+    cv2.fillPoly(mask, [poly.reshape(-1, 1, 2)], 255)
+    inside = mask > 0
+
+    steps = np.arange(0.0, cfg.max_probe_px, cfg.probe_step_px)
+    m = len(golden_pts)
+    local = golden_pts - [x0, y0]
+
+    def sample_at(offsets):
+        """offsets: (m, T, 2) -> (m, T) 布林，是否落在樣品實心區內"""
+        xs = np.clip(np.round(offsets[..., 0]).astype(np.int32), 0, W - 1)
+        ys = np.clip(np.round(offsets[..., 1]).astype(np.int32), 0, H - 1)
+        return inside[ys, xs]
+
+    # 起點是否已在樣品內
+    start_inside = sample_at(local[:, None, :])[:, 0]
+
+    deviation = np.zeros(m, dtype=np.float64)
+    hits = golden_pts.copy()
+
+    # (a) 起點在外 -> 往內走找進入點 = 缺損深度 (正)
+    out_idx = np.where(~start_inside)[0]
+    if len(out_idx):
+        pts = local[out_idx][:, None, :] - normals[out_idx][:, None, :] * steps[None, :, None]
+        ins = sample_at(pts)
+        found = ins.any(axis=1)
+        first = np.argmax(ins, axis=1)
+        d = np.where(found, steps[first], cfg.max_probe_px)
+        deviation[out_idx] = d
+        hits[out_idx] = golden_pts[out_idx] - normals[out_idx] * d[:, None]
+
+    # (b) 起點在內 -> 往外走找離開點 = 外凸量 (負)
+    in_idx = np.where(start_inside)[0]
+    if len(in_idx):
+        pts = local[in_idx][:, None, :] + normals[in_idx][:, None, :] * steps[None, :, None]
+        outs = ~sample_at(pts)
+        found = outs.any(axis=1)
+        first = np.argmax(outs, axis=1)
+        d = np.where(found, steps[first], cfg.max_probe_px)
+        deviation[in_idx] = -d
+        hits[in_idx] = golden_pts[in_idx] + normals[in_idx] * d[:, None]
+
+    return deviation, hits
+
+
 def detect_defects(golden_contour: np.ndarray, sample_contour_aligned: np.ndarray,
-                    roi: RoiDefinition, cfg: DefectDetectionConfig = None) -> DefectResult:
+                    roi: RoiDefinition, cfg: DefectDetectionConfig = None,
+                    alignment_residual_px: float = 0.0) -> DefectResult:
     """
     golden_contour: 標準品原始輪廓點
     sample_contour_aligned: 已透過 transform_points 轉換到標準品座標系的樣品輪廓點
     roi: 定義於標準品座標系上的 RoiDefinition
+    alignment_residual_px: 對齊殘差，用來確保門檻不會低於對齊誤差本身
 
     逐點沿標準品輪廓外法向量方向，找樣品輪廓上對應的最近點 (限制搜尋窗口)，
     有號偏差 = (標準點 - 樣品對應點) 投影到外法向量，> 0 代表材料缺損。
+
+    門檻不再是寫死的常數，而是由資料推估:
+      材料只會變少不會變多 -> 負偏差必定是雜訊 -> 用負偏差反推雜訊標準差 sigma
+      門檻 = max(絕對下限, k*sigma, 對齊殘差*k2)
     """
     cfg = cfg or DEFAULT_CONFIG.defect
 
@@ -856,19 +1018,12 @@ def detect_defects(golden_contour: np.ndarray, sample_contour_aligned: np.ndarra
     golden_roi_pts = golden_resampled[indices]
     roi_normals = golden_normals[indices]
 
-    matched_pts = np.empty((m, 2), dtype=np.float64)
-    raw_deviation = np.empty(m, dtype=np.float64)
-
-    for k in range(m):
-        g_idx = int(indices[k])
-        g_pt = golden_resampled[g_idx]
-        nn_idx, _ = nearest_point_windowed(
-            g_pt, sample_resampled, center_idx=g_idx,
-            window=cfg.nearest_point_search_window,
-        )
-        s_pt = sample_resampled[nn_idx]
-        matched_pts[k] = s_pt
-        raw_deviation[k] = float(np.dot(g_pt - s_pt, roi_normals[k]))
+    # --- 沿法向量射線量測「垂直深度」---
+    # 為什麼不用最近點: 缺口中央的標準品點，其最近的樣品輪廓點會是缺口的「側壁」
+    # 而不是正下方的底部，量到的距離遠小於真實深度 (實測半徑22px的缺角只量到約10px)。
+    # 改成從標準品點沿內法線方向前進，直到進入樣品實心區域，走過的距離才是真實缺損深度。
+    raw_deviation, matched_pts = _probe_depth_along_normals(
+        golden_roi_pts, roi_normals, sample_contour_aligned, cfg)
 
     smoothed = smooth_linear(raw_deviation, cfg.smoothing_window)
 
@@ -876,24 +1031,44 @@ def detect_defects(golden_contour: np.ndarray, sample_contour_aligned: np.ndarra
     total_arclength = cum[-1] + seg_len[-1]
     ds = total_arclength / roi.n_points
 
-    above_thresh = smoothed > cfg.min_deviation_px
+    # --- 由負偏差推估雜訊標準差 ---
+    # 負偏差 = 樣品比標準品外凸，材料不可能自己長回來，所以這些必定是誤差。
+    # 用它們的 RMS 當作雜訊尺度 (以 0 為中心，因為理想無雜訊時應該全為 0)。
+    negatives = smoothed[smoothed < 0]
+    if len(negatives) >= 5:
+        noise_sigma = float(np.sqrt(np.mean(negatives ** 2)))
+    else:
+        noise_sigma = 0.0
+
+    threshold = max(
+        cfg.min_deviation_px,
+        cfg.noise_sigma_k * noise_sigma,
+        cfg.residual_guard_k * float(alignment_residual_px),
+    )
+
+    above_thresh = smoothed > threshold
     runs = find_true_runs(above_thresh, min_length=cfg.min_defect_length_points)
 
     segments = []
     for (a, b) in runs:
-        seg_dev = smoothed[a:b + 1]
+        # 面積只計「超出門檻的部分」，避免把門檻以下的雜訊底墊一起算進去
+        seg_dev = np.clip(smoothed[a:b + 1] - threshold, 0.0, None)
         area = float(np.sum(seg_dev) * ds)
         arc_len = float((b - a + 1) * ds)
         segments.append(DefectSegment(
             local_start=a, local_end=b,
             arc_length_px=arc_len, area_px2=area,
-            max_deviation_px=float(np.max(seg_dev)),
+            max_deviation_px=float(np.max(smoothed[a:b + 1])),
         ))
+
+    golden_area = abs(polygon_signed_area(golden_resampled))
 
     return DefectResult(
         roi_indices=indices, golden_roi_pts=golden_roi_pts,
         sample_matched_pts=matched_pts, deviation_raw=raw_deviation,
         deviation_smoothed=smoothed, ds_px=ds, defect_segments=segments,
+        noise_sigma_px=noise_sigma, threshold_px=threshold,
+        golden_area_px2=golden_area,
     )
 
 
@@ -910,93 +1085,159 @@ class LossResult:
     roi_arclength_px: float
     reference_area_px2: float
     n_defect_segments: int
+    max_defect_depth_px: float = 0.0   # 最深的缺陷 (最直觀的單一指標)
+    noise_sigma_px: float = 0.0        # 推估雜訊標準差
+    threshold_px: float = 0.0          # 實際使用的判定門檻
+    length_ratio_percent: float = 0.0  # 缺陷弧長 / ROI 弧長，輔助參考
 
 
 def compute_loss_percent(defect: DefectResult, cfg: EvaluationConfig = None) -> LossResult:
     """
-    "area" 法 (預設): loss% = 偏差面積總和 / (ROI 弧長 * reference_depth_px) * 100
-    "length" 法: loss% = 缺陷弧長總和 / ROI 弧長 * 100
+    "contour_area" (預設): loss% = 缺損面積 / 標準品輪廓總面積 * 100
+        分母是實際量到的幾何面積，沒有任何假設常數，
+        意義是「這片刀比標準品少了百分之幾的材料」。
+    "length":     loss% = 缺陷弧長 / ROI 弧長 * 100
+    "depth_band": loss% = 缺損面積 / (ROI 弧長 * reference_depth_px) * 100  (舊版定義)
     """
     cfg = cfg or DEFAULT_CONFIG.evaluation
 
     roi_arclength = defect.roi_arclength_px
-    reference_area = roi_arclength * cfg.reference_depth_px
+    defect_area = defect.total_defect_area_px2
 
-    if cfg.method == "area":
-        numerator = defect.total_defect_area_px2
-        denominator = reference_area if reference_area > 1e-9 else 1.0
-        loss_percent = 100.0 * numerator / denominator
+    if cfg.method == "contour_area":
+        reference_area = defect.golden_area_px2
+    elif cfg.method == "depth_band":
+        reference_area = roi_arclength * cfg.reference_depth_px
     elif cfg.method == "length":
-        numerator = defect.total_defect_arclength_px
-        denominator = roi_arclength if roi_arclength > 1e-9 else 1.0
-        loss_percent = 100.0 * numerator / denominator
+        reference_area = defect.golden_area_px2
     else:
         raise ValueError(f"未知的 evaluation.method: {cfg.method}")
 
+    if cfg.method == "length":
+        denom = roi_arclength if roi_arclength > 1e-9 else 1.0
+        loss_percent = 100.0 * defect.total_defect_arclength_px / denom
+    else:
+        denom = reference_area if reference_area > 1e-9 else 1.0
+        loss_percent = 100.0 * defect_area / denom
+
+    length_ratio = (100.0 * defect.total_defect_arclength_px /
+                    (roi_arclength if roi_arclength > 1e-9 else 1.0))
+    max_depth = max((s.max_deviation_px for s in defect.defect_segments), default=0.0)
+
     return LossResult(
         loss_percent=float(loss_percent), method=cfg.method,
-        total_defect_area_px2=defect.total_defect_area_px2,
+        total_defect_area_px2=defect_area,
         total_defect_arclength_px=defect.total_defect_arclength_px,
         roi_arclength_px=roi_arclength, reference_area_px2=reference_area,
         n_defect_segments=len(defect.defect_segments),
+        max_defect_depth_px=float(max_depth),
+        noise_sigma_px=defect.noise_sigma_px,
+        threshold_px=defect.threshold_px,
+        length_ratio_percent=float(length_ratio),
     )
 
 
-def visualize_result(golden_full_contour: np.ndarray, sample_full_contour_aligned: np.ndarray,
+def _draw_label(img, text, org, scale, color, thick):
+    """畫帶黑底的文字，確保在任何背景上都看得清楚。"""
+    (tw, th), bl = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
+    x, y = org
+    cv2.rectangle(img, (x - 6, y - th - 8), (x + tw + 6, y + bl + 4), (0, 0, 0), -1)
+    cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA)
+
+
+def visualize_result(golden, sample, align_matrix: np.ndarray,
                       defect: DefectResult, loss: LossResult,
                       out_path: str = "output/result.png", title_prefix: str = ""):
     """
-    左圖: 全輪廓疊圖 (標準品綠線 / 樣品紅線)，ROI 範圍以黃色框標示
-    右圖: ROI 局部放大，缺陷區段以橘色粗線高亮
+    直接在「待測樣品的原始照片」上把缺陷圈出來。
+
+    這樣看得到缺陷實際長在刀片的哪個位置、缺口多大，
+    比抽象的輪廓折線圖直觀得多。
+
+    畫面內容:
+      綠線  = 標準品輪廓 (已轉換到樣品座標系，代表「原本應該長這樣」)
+      紅線  = 樣品實際輪廓
+      紅圈  = 偵測到的缺陷，圈旁標註編號與最大深度
+      右側  = 每個缺陷的放大圖
+      左上  = 損耗% 等量測數值
     """
-    fig, axes = plt.subplots(1, 2, figsize=(14, 7))
+    vis = sample.image.copy()
+    H, W = vis.shape[:2]
+    inv = invert_affine(align_matrix)        # 標準品座標系 -> 樣品座標系
 
-    ax = axes[0]
-    g_full = np.vstack([golden_full_contour, golden_full_contour[:1]])
-    s_full = np.vstack([sample_full_contour_aligned, sample_full_contour_aligned[:1]])
-    ax.plot(g_full[:, 0], g_full[:, 1], color="green", linewidth=1.5, label="Golden (standard)")
-    ax.plot(s_full[:, 0], s_full[:, 1], color="red", linewidth=1.0, alpha=0.7, label="Sample (aligned)")
+    # 依影像大小縮放線寬字級 (小圖也要縮小，否則字會蓋掉整張圖)
+    s = float(np.clip(W / 1600.0, 0.45, 3.0))
+    t_thin, t_bold = max(1, int(2 * s)), max(2, int(4 * s))
 
-    roi_pts = defect.golden_roi_pts
-    x0, y0 = roi_pts.min(axis=0)
-    x1, y1 = roi_pts.max(axis=0)
-    margin = max(20.0, 0.15 * max(x1 - x0, y1 - y0))
-    ax.add_patch(Rectangle((x0 - margin, y0 - margin), (x1 - x0) + 2 * margin,
-                            (y1 - y0) + 2 * margin, fill=False, edgecolor="gold", linewidth=2))
+    # 標準品輪廓 (應有的形狀)
+    g_in_sample = transform_points(
+        np.asarray(golden.contour, dtype=np.float64), inv).astype(np.int32)
+    cv2.polylines(vis, [g_in_sample.reshape(-1, 1, 2)], True, (0, 220, 0), t_thin, cv2.LINE_AA)
+    # 樣品實際輪廓
+    cv2.polylines(vis, [sample.contour_raw], True, (60, 60, 255), t_thin, cv2.LINE_AA)
 
-    ax.set_title("Full contour overlay (ROI in yellow box)")
-    ax.legend(loc="upper right", fontsize=8)
-    ax.invert_yaxis()
-    ax.set_aspect("equal")
+    # --- 把每個缺陷圈起來 ---
+    crops = []
+    for i, seg in enumerate(defect.defect_segments, 1):
+        pts_g = defect.golden_roi_pts[seg.local_start:seg.local_end + 1]
+        pts_s = transform_points(pts_g, inv)
+        cx, cy = pts_s.mean(axis=0)
+        # 圈的半徑涵蓋整個缺陷區段，並留一點餘裕
+        r = int(max(np.linalg.norm(pts_s - [cx, cy], axis=1).max() * 1.5, 30 * s))
+        cx, cy = int(cx), int(cy)
+        cv2.circle(vis, (cx, cy), r, (0, 0, 255), t_bold, cv2.LINE_AA)
+        _draw_label(vis, f"#{i}  {seg.max_deviation_px:.0f}px",
+                    (cx + r + int(8 * s), cy), 0.9 * s, (0, 0, 255), max(2, int(2 * s)))
 
-    ax2 = axes[1]
-    ax2.plot(defect.golden_roi_pts[:, 0], defect.golden_roi_pts[:, 1],
-              color="green", linewidth=2, label="Golden edge (ROI)")
-    ax2.plot(defect.sample_matched_pts[:, 0], defect.sample_matched_pts[:, 1],
-              color="red", linewidth=1.5, alpha=0.8, label="Sample edge (ROI)")
+        # 取缺陷附近的原圖小塊，等一下放右邊當放大圖
+        pad = int(r * 1.8)
+        x0, y0 = max(0, cx - pad), max(0, cy - pad)
+        x1, y1 = min(W, cx + pad), min(H, cy + pad)
+        if x1 - x0 > 10 and y1 - y0 > 10:
+            crops.append((i, seg, sample.image[y0:y1, x0:x1].copy(),
+                          (cx - x0, cy - y0), r))
 
-    for seg in defect.defect_segments:
-        pts = defect.golden_roi_pts[seg.local_start:seg.local_end + 1]
-        spts = defect.sample_matched_pts[seg.local_start:seg.local_end + 1]
-        ax2.plot(pts[:, 0], pts[:, 1], color="orange", linewidth=4, alpha=0.8, solid_capstyle="round")
-        ax2.plot(spts[:, 0], spts[:, 1], color="darkorange", linewidth=3, alpha=0.6, linestyle="--")
+    # --- 左上角數值 ---
+    verdict = "NG" if defect.defect_segments else "OK"
+    vcol = (0, 0, 255) if defect.defect_segments else (0, 200, 0)
+    y = int(60 * s)
+    _draw_label(vis, f"{title_prefix}{verdict}   Loss = {loss.loss_percent:.2f}%",
+                (int(20 * s), y), 1.5 * s, vcol, max(3, int(3 * s)))
+    for line in (
+        f"max depth   : {loss.max_defect_depth_px:.1f} px",
+        f"defects     : {loss.n_defect_segments}",
+        f"threshold   : {loss.threshold_px:.1f} px  (noise {loss.noise_sigma_px:.1f} px)",
+        f"defect area : {loss.total_defect_area_px2:.0f} px^2",
+        f"method      : {loss.method}",
+    ):
+        y += int(46 * s)
+        _draw_label(vis, line, (int(20 * s), y), 0.9 * s, (255, 255, 255), max(2, int(2 * s)))
 
-    ax2.set_xlim(x0 - margin, x1 + margin)
-    ax2.set_ylim(y1 + margin, y0 - margin)
-    ax2.set_aspect("equal")
-    ax2.legend(loc="upper right", fontsize=8)
-    ax2.set_title(f"ROI defect detail — {loss.n_defect_segments} segment(s) highlighted")
+    # --- 右側放大圖 ---
+    if crops:
+        panel_w = int(W * 0.28)
+        cell = panel_w
+        panel = np.full((H, panel_w, 3), 35, np.uint8)
+        n_show = min(len(crops), max(1, H // cell))
+        for k in range(n_show):
+            i, seg, crop, (lx, ly), r = crops[k]
+            ch, cw = crop.shape[:2]
+            sc = cell / max(ch, cw)
+            small = cv2.resize(crop, (int(cw * sc), int(ch * sc)))
+            cv2.circle(small, (int(lx * sc), int(ly * sc)), int(r * sc),
+                       (0, 0, 255), max(2, int(2 * s)), cv2.LINE_AA)
+            yy = k * cell
+            hh = min(small.shape[0], H - yy)
+            if hh <= 0:
+                break
+            panel[yy:yy + hh, :small.shape[1]] = small[:hh]
+            _draw_label(panel, f"#{i} depth {seg.max_deviation_px:.0f}px",
+                        (10, yy + int(34 * s)), 0.8 * s, (0, 200, 255), max(2, int(2 * s)))
+        vis = np.hstack([vis, panel])
 
-    fig.suptitle(
-        f"{title_prefix}Loss = {loss.loss_percent:.2f}%  "
-        f"(method={loss.method}, defect_area={loss.total_defect_area_px2:.1f}px^2, "
-        f"roi_arclen={loss.roi_arclength_px:.1f}px)",
-        fontsize=12, fontweight="bold",
-    )
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
-    fig.savefig(out_path, dpi=150)
-    plt.close(fig)
+    cv2.imwrite(out_path, vis)
     return out_path
+
 
 
 # =============================================================================
@@ -1261,27 +1502,44 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
         status = "OK" if v.success else "FAILED"
         print(f"  - {k}: {status}, residual={v.residual:.3f}, details={v.details}")
 
-    sample_contour_aligned = transform_points(sample.contour, best_align.matrix)
+    # --- 穩健化: 剔除缺角區再重估轉換，避免缺角把對齊拉歪 ---
+    refined_M, refined_res = refine_alignment_excluding_defects(
+        sample.contour, golden.contour, best_align.matrix, cfg.alignment)
+    if refined_res < best_align.residual - 1e-6:
+        print(f"[Alignment] 剔除缺陷區後重新對齊: {best_align.residual:.3f} -> {refined_res:.3f}px")
+    align_matrix, align_residual = refined_M, min(refined_res, best_align.residual)
+    if refined_res > best_align.residual:
+        align_matrix = best_align.matrix
+
+    sample_contour_aligned = transform_points(sample.contour, align_matrix)
 
     # --- 缺陷偵測 (幾何比對) + 損耗% (比對結果彙整) ---
-    defect = detect_defects(golden.contour, sample_contour_aligned, roi, cfg.defect)
+    defect = detect_defects(golden.contour, sample_contour_aligned, roi, cfg.defect,
+                             alignment_residual_px=align_residual)
     loss = compute_loss_percent(defect, cfg.evaluation)
+    print(f"[Defect] 雜訊sigma={defect.noise_sigma_px:.2f}px -> 判定門檻={defect.threshold_px:.2f}px, "
+          f"找到 {len(defect.defect_segments)} 個缺陷區段")
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    visualize_result(golden.contour, sample_contour_aligned, defect, loss,
+    visualize_result(golden, sample, align_matrix, defect, loss,
                       out_path=out_path, title_prefix=title_prefix)
 
     summary = {
         "golden_path": golden_path,
         "sample_path": sample_path,
         "alignment_method": best_align.method,
-        "alignment_residual_px": best_align.residual,
+        "alignment_residual_px": align_residual,
         "loss_percent": loss.loss_percent,
         "loss_method": loss.method,
+        "max_defect_depth_px": loss.max_defect_depth_px,
+        "noise_sigma_px": loss.noise_sigma_px,
+        "threshold_px": loss.threshold_px,
         "n_defect_segments": loss.n_defect_segments,
         "total_defect_area_px2": loss.total_defect_area_px2,
         "total_defect_arclength_px": loss.total_defect_arclength_px,
+        "length_ratio_percent": loss.length_ratio_percent,
         "roi_arclength_px": loss.roi_arclength_px,
+        "golden_area_px2": defect.golden_area_px2,
         "visualization": out_path,
     }
     return summary

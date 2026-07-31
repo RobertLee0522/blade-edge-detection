@@ -25,7 +25,7 @@ REM 3) Fall back to whatever "python" is on PATH
 if not defined PYTHON_EXE set "PYTHON_EXE=python"
 
 REM Verify the interpreter can actually import sam2 (and the rest of the stack)
-"%PYTHON_EXE%" -c "import sam2, torch, cv2, numpy, matplotlib, PIL" >nul 2>&1
+"%PYTHON_EXE%" -c "import sam2, torch, cv2, numpy, PIL" >nul 2>&1
 if errorlevel 1 (
     echo [ERROR] Could not find a Python environment with the SAM2 stack installed.
     echo.

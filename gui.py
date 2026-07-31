@@ -4,7 +4,10 @@
 一個視窗跑完整條流程，不需要開其他程式:
   步驟1 選擇標準品與待測樣品影像
   步驟2 在「標準品」分頁左鍵點擊刀片 -> SAM2 分割出輪廓
-  步驟3 在「樣品」分頁左鍵點擊刀片 -> 同樣分割
+  步驟3 樣品分割 (二選一):
+          a) 按「⚡ 自動找出樣品物體」-> 程式自動比對出同一個物體 (免點擊)
+          b) 在「樣品」分頁左鍵點擊刀片 -> 手動分割
+        直接按執行比對也會自動處理這一步。
   步驟4 回標準品分頁，框選要比對的 ROI 區域
   步驟5 執行比對 -> 損耗% + 對齊殘差 + 視覺化疊圖
 
@@ -30,7 +33,7 @@ from tkinter import ttk, filedialog, messagebox
 import cv2
 from PIL import Image, ImageTk
 
-from main import RoiDefinition, run_pipeline
+from main import RoiDefinition, run_pipeline, auto_find_matching_object, DEFAULT_CONFIG
 from sam2_segment import Sam2Segmenter, Sam2Config, load_image_bgr
 
 CANVAS_W, CANVAS_H = 660, 540
@@ -128,7 +131,7 @@ class BladeInspectorGUI(tk.Tk):
         self.golden_tab = ttk.Frame(self.tabs)
         self.sample_tab = ttk.Frame(self.tabs)
         self.tabs.add(self.golden_tab, text="  步驟2: 標準品 (點擊分割 + 框選 ROI)  ")
-        self.tabs.add(self.sample_tab, text="  步驟3: 樣品 (點擊分割)  ")
+        self.tabs.add(self.sample_tab, text="  步驟3: 樣品 (點擊分割，或用自動比對)  ")
         self.tabs.bind("<<NotebookTabChanged>>", self._on_tab_change)
 
         self.canvas = tk.Canvas(left, width=CANVAS_W, height=CANVAS_H,
@@ -148,6 +151,15 @@ class BladeInspectorGUI(tk.Tk):
         ttk.Button(ctrl, text="切換候選 mask", command=self._cycle_candidate).pack(side="left")
         ttk.Button(ctrl, text="清除本張分割", command=self._clear_active).pack(side="left", padx=4)
         ttk.Button(ctrl, text="另存本張輪廓/遮罩", command=self._save_active).pack(side="left")
+
+        auto_row = ttk.Frame(left)
+        auto_row.pack(fill="x", padx=2, pady=(6, 0))
+        self.auto_button = ttk.Button(
+            auto_row, text="⚡ 自動找出樣品物體 (免點擊步驟3)",
+            command=self._auto_match_sample)
+        self.auto_button.pack(side="left")
+        ttk.Label(auto_row, foreground="#555",
+                  text="  ← 點完標準品後按這個，程式自動在樣品圖找同一個物體").pack(side="left")
 
         roi_row = ttk.Frame(left)
         roi_row.pack(fill="x", padx=2, pady=(8, 0))
@@ -203,7 +215,7 @@ class BladeInspectorGUI(tk.Tk):
         marks = [
             f"{DONE if self.golden.path and self.sample.path else TODO} 1.選影像",
             f"{DONE if self.golden.segmented else TODO} 2.標準品分割",
-            f"{DONE if self.sample.segmented else TODO} 3.樣品分割",
+            f"{DONE if self.sample.segmented else TODO} 3.樣品分割(可自動)",
             f"{DONE if roi_ok else TODO} 4.框選ROI",
             f"{DONE if self.last_summary else TODO} 5.執行比對",
         ]
@@ -457,6 +469,64 @@ class BladeInspectorGUI(tk.Tk):
         self.status_var.set(
             f"{slot.label}已切換到候選 mask {slot.candidate_index + 1}/{len(cands)}。")
 
+    def _auto_match_sample(self):
+        """只點標準品，讓程式自動在樣品影像中找出同一個物體。"""
+        if self._busy or self._running:
+            return
+        if not self.golden.segmented:
+            messagebox.showerror("錯誤", "請先完成步驟2: 在「標準品」分頁左鍵點擊刀片。")
+            self.tabs.select(self.golden_tab)
+            return
+        if self.sample.image_bgr is None:
+            messagebox.showerror("錯誤", "請先在步驟1選擇待測樣品影像。")
+            return
+
+        self._busy = True
+        self.auto_button.config(state="disabled")
+        self.tabs.select(self.sample_tab)
+        self.status_var.set("自動比對中 (在樣品影像上搜尋候選物體)，約需 10 秒...")
+        threading.Thread(target=self._auto_match_worker, daemon=True).start()
+
+    def _auto_match_worker(self):
+        try:
+            # 注意: 這裡在背景執行緒，不能碰任何 tkinter 物件 (不能用 _ensure_embedding)，
+            # 只做純運算，UI 更新一律透過 self.after 丟回主執行緒。
+            if getattr(self.segmenter, "_current_slot", None) is not self.sample:
+                self.segmenter.set_image(self.sample.image_bgr)
+                self.segmenter._current_slot = self.sample
+            result, residual, n_cand = auto_find_matching_object(
+                self.segmenter, self.golden.result, DEFAULT_CONFIG.auto_match,
+                progress=lambda m: self.after(0, self.status_var.set, f"自動比對: {m}"),
+            )
+            self.after(0, self._on_auto_match_done, result, residual, n_cand, None)
+        except Exception as e:
+            self.after(0, self._on_auto_match_done, None, 0, 0, e)
+
+    def _on_auto_match_done(self, result, residual, n_cand, error):
+        self._busy = False
+        self.auto_button.config(state="normal")
+        if error is not None:
+            self.status_var.set("自動比對失敗。")
+            messagebox.showerror(
+                "自動比對失敗",
+                f"{error}\n\n可以改成手動在「樣品」分頁左鍵點擊刀片。")
+            return
+
+        self.sample.result = result
+        # 記錄形心當作點擊點，讓後續 run_pipeline 能用同一個結果
+        M = cv2.moments(result.contour_raw)
+        if M["m00"] > 0:
+            self.sample.click = (int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"]))
+        self.sample.negative_points = []
+        self.sample.candidate_index = 0
+
+        self._render()
+        self._update_seg_info()
+        self._refresh_steps()
+        nxt = "  → 接著回標準品分頁框選 ROI。" if self.roi_rect_original is None else "  → 可以按「執行比對」了。"
+        self.status_var.set(
+            f"自動比對成功: 從 {n_cand} 個候選中選出，對齊殘差 {residual:.2f}px。{nxt}")
+
     def _clear_active(self):
         slot = self.active
         slot.reset_segmentation()
@@ -517,10 +587,8 @@ class BladeInspectorGUI(tk.Tk):
             messagebox.showerror("錯誤", "步驟2未完成: 請在「標準品」分頁左鍵點擊刀片完成分割。")
             self.tabs.select(self.golden_tab)
             return
-        if not self.sample.segmented:
-            messagebox.showerror("錯誤", "步驟3未完成: 請在「樣品」分頁左鍵點擊刀片完成分割。")
-            self.tabs.select(self.sample_tab)
-            return
+        # 步驟3 可以不做: 樣品沒分割時，run_pipeline 會自動比對出對應物體
+        auto_sample = not self.sample.segmented
 
         roi_path = self.roi_path_var.get().strip() or None
         if self.roi_rect_original is None and not (roi_path and os.path.exists(roi_path)):
@@ -532,19 +600,28 @@ class BladeInspectorGUI(tk.Tk):
 
         self._running = True
         self.run_button.config(state="disabled")
-        self.status_var.set("執行中 (SAM2 分割 + 對齊 + 缺陷偵測)，請稍候...")
+        self.status_var.set(
+            "執行中 (自動比對樣品 + 對齊 + 缺陷偵測)，請稍候..." if auto_sample
+            else "執行中 (SAM2 分割 + 對齊 + 缺陷偵測)，請稍候..."
+        )
+        # 直接把畫面上已確認的分割結果傳進去，不要只傳座標讓 pipeline 重算 ——
+        # SAM2 的 mask 無法只靠座標重現，重算會得到不同輪廓，
+        # 導致使用者看到的綠線與實際比對用的輪廓不一致。
         threading.Thread(target=self._run_worker, args=(
             self.golden.path, self.sample.path, roi_path, self.roi_rect_original,
             self.method_var.get(), self.out_path_var.get().strip() or "output/result.png",
-            self.golden.click, self.sample.click,
+            self.golden.click, self.golden.result,
+            None if auto_sample else self.sample.result,
         ), daemon=True).start()
 
-    def _run_worker(self, golden, sample, roi_path, roi_rect, method, out_path, gclick, sclick):
+    def _run_worker(self, golden, sample, roi_path, roi_rect, method, out_path,
+                     gclick, gresult, sresult):
         try:
             summary = run_pipeline(
                 golden_path=golden, sample_path=sample, roi_path=roi_path,
                 roi_rect=roi_rect, method=method, out_path=out_path,
-                segmenter="sam2", golden_click=gclick, sample_click=sclick,
+                segmenter="sam2", golden_click=gclick,
+                golden_result=gresult, sample_result=sresult,
             )
             self.after(0, self._on_run_ok, summary)
         except Exception as e:

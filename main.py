@@ -91,12 +91,30 @@ class EvaluationConfig:
 
 
 @dataclass
+class AutoMatchConfig:
+    """樣品自動比對: 只點標準品，程式自動在樣品圖中找出同一個物體。"""
+    # 在樣品圖上灑 grid_n x grid_n 個提示點，每點取 SAM2 的全部候選 mask
+    grid_n: int = 8
+    # 面積與標準品相差太多的候選直接淘汰 (倍率下限/上限)
+    min_area_ratio: float = 0.4
+    max_area_ratio: float = 2.5
+    # 去重: 面積差異 < 此比例且形心距離 < 影像寬度 * 此比例，視為同一個物體
+    dedupe_area_tol: float = 0.04
+    dedupe_centroid_frac: float = 0.03
+    # 用 cv2.matchShapes 粗排後，只對前 K 名跑真正的對齊 (較耗時)
+    align_top_k: int = 4
+    # 最佳候選的對齊殘差若仍超過此值，視為「找不到可信的對應物體」
+    max_residual_px: float = 30.0
+
+
+@dataclass
 class Config:
     preprocess: PreprocessConfig = field(default_factory=PreprocessConfig)
     resample: ResampleConfig = field(default_factory=ResampleConfig)
     alignment: AlignmentConfig = field(default_factory=AlignmentConfig)
     defect: DefectDetectionConfig = field(default_factory=DefectDetectionConfig)
     evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
+    auto_match: AutoMatchConfig = field(default_factory=AutoMatchConfig)
 
 
 DEFAULT_CONFIG = Config()
@@ -992,49 +1010,207 @@ def parse_rect(s: str):
     return tuple(parts)
 
 
+def auto_find_matching_object(seg, golden_result, cfg: AutoMatchConfig = None,
+                               progress=None):
+    """
+    在「目前 segmenter 已載入的樣品影像」中，自動找出與標準品輪廓對應的同一個物體。
+
+    使用者只需要點標準品那一張，樣品這張由程式自動比對。作法:
+      1. 在樣品影像上灑 grid_n x grid_n 個提示點，每個點取 SAM2 的全部候選 mask
+         (重點: 不能只取分數最高的那個，正確的物體常常在第 2/3 個候選裡)
+      2. 用面積比例快速淘汰明顯不對的候選，再依形心+面積去重
+      3. 用 cv2.matchShapes 做形狀相似度粗排 (縮放/旋轉不變)
+      4. 對前 K 名跑真正的輪廓對齊，用「對齊殘差」決定最終答案
+         —— 殘差就是我們真正在意的指標，所以直接拿它當判準
+
+    seg: 已 set_image(樣品影像) 的 Sam2Segmenter
+    golden_result: 標準品的分割結果 (需有 .contour_raw / .contour / .mask / .gray)
+    progress: 可選的 callable(str)，用來回報進度給 UI
+
+    回傳 (best_result, residual, n_unique_candidates)
+    """
+    cfg = cfg or DEFAULT_CONFIG.auto_match
+
+    def report(msg):
+        if progress:
+            progress(msg)
+
+    predictor = seg.load_model()
+    image = seg._image_bgr
+    if image is None:
+        raise RuntimeError("segmenter 尚未設定樣品影像，請先呼叫 set_image()。")
+
+    h, w = image.shape[:2]
+    g_contour = golden_result.contour_raw
+    g_area = cv2.contourArea(g_contour)
+    lo, hi = cfg.min_area_ratio * g_area, cfg.max_area_ratio * g_area
+
+    # --- 1) 網格提示，收集所有候選 mask ---
+    n = cfg.grid_n
+    report(f"在樣品影像上灑 {n}x{n} 個提示點搜尋候選物體...")
+    candidates = []
+    for i in range(1, n + 1):
+        for j in range(1, n + 1):
+            x, y = int(i / (n + 1) * w), int(j / (n + 1) * h)
+            try:
+                masks, scores, _ = predictor.predict(
+                    point_coords=np.array([[x, y]]),
+                    point_labels=np.array([1]),
+                    multimask_output=True,
+                )
+            except Exception:
+                continue
+            for m, sc in zip(masks, scores):
+                binary = (m.astype(np.uint8) * 255)
+                contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+                if not contours:
+                    continue
+                c = max(contours, key=cv2.contourArea)
+                area = cv2.contourArea(c)
+                if not (lo < area < hi):
+                    continue
+                M = cv2.moments(c)
+                if M["m00"] < 1:
+                    continue
+                cen = (M["m10"] / M["m00"], M["m01"] / M["m00"])
+                clean = np.zeros_like(binary)
+                cv2.drawContours(clean, [c], -1, 255, thickness=cv2.FILLED)
+                candidates.append({
+                    "contour": c, "area": area, "cen": cen, "mask": clean,
+                    "score": float(sc),
+                    "shape": cv2.matchShapes(g_contour, c, cv2.CONTOURS_MATCH_I1, 0),
+                })
+
+    if not candidates:
+        raise RuntimeError(
+            "自動比對找不到任何面積相近的候選物體。\n"
+            "請改成手動在樣品分頁點擊刀片，或調整 AutoMatchConfig 的面積比例範圍。"
+        )
+
+    # --- 2) 去重 (同一物體會被多個提示點選到)，保留形狀最像的那個 ---
+    unique = []
+    for c in sorted(candidates, key=lambda c: c["shape"]):
+        dup = False
+        for u in unique:
+            area_close = abs(c["area"] - u["area"]) / max(c["area"], u["area"]) < cfg.dedupe_area_tol
+            cen_close = np.hypot(c["cen"][0] - u["cen"][0],
+                                  c["cen"][1] - u["cen"][1]) < cfg.dedupe_centroid_frac * w
+            if area_close and cen_close:
+                dup = True
+                break
+        if not dup:
+            unique.append(c)
+
+    report(f"找到 {len(unique)} 個候選物體，正在用輪廓對齊挑出最相符的...")
+
+    # --- 3) 對形狀最像的前 K 名跑真正的對齊，用殘差決定 ---
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    best = None
+    for c in unique[:cfg.align_top_k]:
+        try:
+            align, _ = compare_and_align(
+                gray, golden_result.gray, c["mask"], golden_result.mask,
+                c["contour"].reshape(-1, 2).astype(np.float64), golden_result.contour,
+                method="icp",
+            )
+        except Exception:
+            continue
+        if best is None or align.residual < best[1]:
+            best = (c, align.residual)
+
+    if best is None:
+        raise RuntimeError("自動比對的候選物體都無法完成對齊，請改用手動點擊。")
+
+    c, residual = best
+    if residual > cfg.max_residual_px:
+        raise RuntimeError(
+            f"自動比對找到的最佳候選對齊殘差仍高達 {residual:.1f}px "
+            f"(門檻 {cfg.max_residual_px:.0f}px)，代表樣品圖中可能沒有對應的同一個物體。\n"
+            "請改成手動在樣品分頁點擊刀片確認。"
+        )
+
+    result = seg.result_from_mask(c["mask"], c["score"])
+    report(f"自動比對完成: 對齊殘差 {residual:.2f}px")
+    return result, residual, len(unique)
+
+
 def segment_images(golden_path: str, sample_path: str, segmenter: str = "sam2",
-                    golden_click=None, sample_click=None, cfg: Config = None):
+                    golden_click=None, sample_click=None, cfg: Config = None,
+                    golden_result=None, sample_result=None):
     """
     取得標準品與樣品的輪廓。
 
     segmenter="sam2" (預設，真實照片用):
-        用 SAM2 點擊式分割。需要提供 golden_click / sample_click 座標 (x, y)，
-        代表「點在待測物體上的位置」。若只提供 golden_click，樣品會沿用同一個
-        座標 (固定治具拍攝時兩張圖的物體位置大致相同)。
+        用 SAM2 點擊式分割。必須提供 golden_click (x, y) = 點在標準品物體上的位置。
+        sample_click 可省略 —— 省略時會自動在樣品影像中比對出同一個物體
+        (見 auto_find_matching_object)，也就是「只點一張圖就能跑完」。
+
+    golden_result / sample_result:
+        已經算好的分割結果 (例如 GUI 上已經分割並確認過的)。給了就直接沿用，
+        不再重算。這很重要: SAM2 的分割結果無法只靠一個座標重現
+        (在某個 mask 的形心重新提示，得到的往往是另一個 mask)，
+        所以呼叫端若已經有結果，一定要直接傳進來，避免畫面上看到的輪廓
+        與實際拿去比對的輪廓不一致。
 
     segmenter="threshold" (僅供合成測試圖 / 乾淨單色背景使用):
         用模組1 的灰階閾值分割，不需要 GPU 與 SAM2 環境。
     """
     cfg = cfg or DEFAULT_CONFIG
 
+    if golden_result is not None and sample_result is not None:
+        return golden_result, sample_result
+
     if segmenter == "threshold":
-        return (extract_contour(golden_path, cfg.preprocess),
-                extract_contour(sample_path, cfg.preprocess))
+        return (golden_result or extract_contour(golden_path, cfg.preprocess),
+                sample_result or extract_contour(sample_path, cfg.preprocess))
 
     if segmenter != "sam2":
         raise ValueError(f"未知的 segmenter: {segmenter} (可用: sam2 / threshold)")
 
-    if golden_click is None:
+    if golden_result is None and golden_click is None:
         raise ValueError(
             "使用 SAM2 分割時必須提供 --golden-click x,y (點在待測物體上的位置)。"
             "可以先用 gui.py 開圖點一下確認要點哪裡 (或直接用 GUI 跑完整流程)。"
         )
-    if sample_click is None:
-        sample_click = golden_click
 
     from sam2_segment import get_shared_segmenter, load_image_bgr
 
     seg = get_shared_segmenter()
     print(f"[SAM2] device={seg.device}, checkpoint={os.path.basename(seg.checkpoint)}")
 
-    results = []
-    for path, click in ((golden_path, golden_click), (sample_path, sample_click)):
-        image = load_image_bgr(path)
-        seg.set_image(image)
-        r = seg.segment_from_click(int(click[0]), int(click[1]))
-        print(f"[SAM2] {os.path.basename(path)}: 點擊 ({int(click[0])},{int(click[1])}) -> "
-              f"輪廓點數={len(r.contour)}, score={r.score:.4f}")
-        results.append(r)
+    # --- 標準品: 依使用者點擊分割 ---
+    if golden_result is not None:
+        golden = golden_result
+        print(f"[SAM2] {os.path.basename(golden_path)}: 沿用既有分割結果 "
+              f"(輪廓點數={len(golden.contour)})")
+    else:
+        seg.set_image(load_image_bgr(golden_path))
+        golden = seg.segment_from_click(int(golden_click[0]), int(golden_click[1]))
+        print(f"[SAM2] {os.path.basename(golden_path)}: 點擊 "
+              f"({int(golden_click[0])},{int(golden_click[1])}) -> "
+              f"輪廓點數={len(golden.contour)}, score={golden.score:.4f}")
+
+    # --- 樣品: 已有結果 > 指定座標 > 自動比對 ---
+    if sample_result is not None:
+        sample = sample_result
+        print(f"[SAM2] {os.path.basename(sample_path)}: 沿用既有分割結果 "
+              f"(輪廓點數={len(sample.contour)})")
+    else:
+        seg.set_image(load_image_bgr(sample_path))
+        if sample_click is not None:
+            sample = seg.segment_from_click(int(sample_click[0]), int(sample_click[1]))
+            print(f"[SAM2] {os.path.basename(sample_path)}: 點擊 "
+                  f"({int(sample_click[0])},{int(sample_click[1])}) -> "
+                  f"輪廓點數={len(sample.contour)}, score={sample.score:.4f}")
+        else:
+            print(f"[SAM2] {os.path.basename(sample_path)}: 未指定點擊座標，自動比對中...")
+            sample, residual, n_cand = auto_find_matching_object(
+                seg, golden, cfg.auto_match, progress=lambda m: print(f"[AutoMatch] {m}"))
+            print(f"[SAM2] {os.path.basename(sample_path)}: 自動比對成功 "
+                  f"(從 {n_cand} 個候選中選出, 對齊殘差 {residual:.2f}px) -> "
+                  f"輪廓點數={len(sample.contour)}")
+
+    results = [golden, sample]
 
     return results[0], results[1]
 
@@ -1042,13 +1218,20 @@ def segment_images(golden_path: str, sample_path: str, segmenter: str = "sam2",
 def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
                   roi_rect=None, method: str = "auto", out_path: str = "output/result.png",
                   cfg: Config = None, title_prefix: str = "",
-                  segmenter: str = "sam2", golden_click=None, sample_click=None):
-    """一次跑完分割 -> ROI -> 對齊 -> 缺陷偵測 -> 損耗% -> 視覺化。"""
+                  segmenter: str = "sam2", golden_click=None, sample_click=None,
+                  golden_result=None, sample_result=None):
+    """
+    一次跑完分割 -> ROI -> 對齊 -> 缺陷偵測 -> 損耗% -> 視覺化。
+
+    golden_result / sample_result: 已算好的分割結果，給了就不重算
+    (GUI 會用這個把畫面上確認過的輪廓直接帶進來，見 segment_images 說明)。
+    """
     cfg = cfg or DEFAULT_CONFIG
 
     golden, sample = segment_images(
         golden_path, sample_path, segmenter=segmenter,
         golden_click=golden_click, sample_click=sample_click, cfg=cfg,
+        golden_result=golden_result, sample_result=sample_result,
     )
 
     if roi_path and os.path.exists(roi_path):
@@ -1120,7 +1303,8 @@ def main():
     parser.add_argument("--golden-click", type=parse_point, default=None,
                          help="SAM2 分割用: 在標準品影像上點擊物體的座標 x,y")
     parser.add_argument("--sample-click", type=parse_point, default=None,
-                         help="SAM2 分割用: 在樣品影像上點擊物體的座標 x,y (省略則沿用 --golden-click)")
+                         help="SAM2 分割用: 在樣品影像上點擊物體的座標 x,y "
+                              "(省略則自動在樣品圖中比對出同一個物體)")
     parser.add_argument("--roi", default=None, help="ROI 定義 json 路徑 (讀取或儲存)")
     parser.add_argument("--roi-rect", type=parse_rect, default=None,
                          help="以 x,y,w,h 直接定義 ROI 矩形 (跳過互動式選取)")

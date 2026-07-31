@@ -1,15 +1,18 @@
 """
-陶瓷刀刃缺角/裂痕影像比對檢測 -- 桌面 GUI (SAM2 分割版)。
+陶瓷刀刃缺角/裂痕影像比對檢測 -- 整合式桌面 GUI (SAM2 分割)。
 
-操作流程:
-  1. 選擇標準品影像與待測樣品影像
-  2. 在「標準品」分頁左鍵點擊刀片 -> SAM2 分割出輪廓 (綠線)
-     在「樣品」分頁左鍵點擊刀片 -> 同樣分割出輪廓
-     (兩張圖各自需要點一次，因為手持拍攝時物體位置不一定相同)
-  3. 回到「標準品」分頁，勾選「框選 ROI 模式」後拖曳滑鼠框出要比對的區域
-  4. 按「執行比對」-> 輸出損耗%、對齊殘差與視覺化疊圖
+一個視窗跑完整條流程，不需要開其他程式:
+  步驟1 選擇標準品與待測樣品影像
+  步驟2 在「標準品」分頁左鍵點擊刀片 -> SAM2 分割出輪廓
+  步驟3 在「樣品」分頁左鍵點擊刀片 -> 同樣分割
+  步驟4 回標準品分頁，框選要比對的 ROI 區域
+  步驟5 執行比對 -> 損耗% + 對齊殘差 + 視覺化疊圖
 
-執行 (必須用 sam2 專屬環境):
+分割微調 (兩個分頁都可用):
+  左鍵 = 選取物體 / 右鍵 = 排除多餘區域 (可連續點多個)
+  「切換候選 mask」= 在 SAM2 給的多個候選之間切換
+
+執行 (需要 sam2 環境):
     conda activate sam2
     python gui.py
 或直接雙擊 run_gui.bat
@@ -30,28 +33,42 @@ from PIL import Image, ImageTk
 from main import RoiDefinition, run_pipeline
 from sam2_segment import Sam2Segmenter, Sam2Config, load_image_bgr
 
-CANVAS_W, CANVAS_H = 640, 520
-RESULT_CANVAS_W, RESULT_CANVAS_H = 900, 450
+CANVAS_W, CANVAS_H = 660, 540
+RESULT_CANVAS_W, RESULT_CANVAS_H = 880, 440
+
+DONE, TODO = "✔", "○"
 
 
 class _ImageSlot:
-    """儲存一張影像 (標準品或樣品) 的狀態。"""
+    """一張影像 (標準品或樣品) 的完整狀態。"""
 
     def __init__(self, label):
         self.label = label
         self.path = None
         self.image_bgr = None
         self.embedding_ready = False
-        self.click = None          # (x, y) 原始影像座標
-        self.result = None         # SegmentResult
+        self.click = None              # 正向提示點 (x, y)
+        self.negative_points = []      # 負向提示點 [(x, y), ...]
+        self.result = None             # SegmentResult
+        self.candidate_index = 0
         self.display_scale = 1.0
+
+    @property
+    def segmented(self) -> bool:
+        return self.result is not None
+
+    def reset_segmentation(self):
+        self.click = None
+        self.negative_points = []
+        self.result = None
+        self.candidate_index = 0
 
 
 class BladeInspectorGUI(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("陶瓷刀刃缺角/裂痕影像比對檢測 (SAM2)")
-        self.geometry("1620x950")
+        self.title("陶瓷刀刃缺角/裂痕影像比對檢測 (SAM2 整合版)")
+        self.geometry("1660x980")
 
         self.golden = _ImageSlot("標準品")
         self.sample = _ImageSlot("樣品")
@@ -62,7 +79,8 @@ class BladeInspectorGUI(tk.Tk):
         self.out_path_var = tk.StringVar(value="output/result.png")
         self.method_var = tk.StringVar(value="auto")
         self.roi_mode = tk.BooleanVar(value=False)
-        self.status_var = tk.StringVar(value="請先選擇標準品與樣品影像。")
+        self.status_var = tk.StringVar(value="步驟1: 請先選擇標準品與待測樣品影像。")
+        self.steps_var = tk.StringVar()
 
         self.segmenter = Sam2Segmenter(Sam2Config())
         self.active = self.golden
@@ -74,87 +92,122 @@ class BladeInspectorGUI(tk.Tk):
         self._running = False
         self.photo = None
         self.result_photo = None
+        self.last_summary = None
 
         self._build_layout()
+        self._refresh_steps()
 
     # ------------------------------------------------------------------
     # 版面
     # ------------------------------------------------------------------
     def _build_layout(self):
-        top = ttk.Frame(self, padding=8)
-        top.pack(fill="x")
+        # --- 步驟指示列 ---
+        steps = ttk.Frame(self, padding=(10, 8, 10, 0))
+        steps.pack(fill="x")
+        ttk.Label(steps, textvariable=self.steps_var,
+                  font=("Segoe UI", 10, "bold"), foreground="#0a5").pack(side="left")
+
+        # --- 檔案選擇 ---
+        top = ttk.LabelFrame(self, text="步驟1: 選擇影像", padding=8)
+        top.pack(fill="x", padx=10, pady=(6, 0))
         self._file_row(top, "標準品影像:", self.golden_path_var,
                        lambda: self._pick_image(self.golden), 0)
         self._file_row(top, "待測樣品影像:", self.sample_path_var,
                        lambda: self._pick_image(self.sample), 1)
-
-        opt = ttk.Frame(top)
-        opt.grid(row=2, column=0, columnspan=3, sticky="we", pady=(6, 0))
-        ttk.Label(opt, text="ROI 檔:").pack(side="left")
-        ttk.Entry(opt, textvariable=self.roi_path_var, width=28).pack(side="left", padx=4)
-        ttk.Button(opt, text="載入既有 ROI", command=self._load_roi).pack(side="left")
-        ttk.Label(opt, text="  對齊:").pack(side="left")
-        ttk.Combobox(opt, textvariable=self.method_var, values=["auto", "orb", "icp"],
-                     width=6, state="readonly").pack(side="left", padx=4)
-        ttk.Label(opt, text="  輸出:").pack(side="left")
-        ttk.Entry(opt, textvariable=self.out_path_var, width=26).pack(side="left", padx=4)
         top.columnconfigure(1, weight=1)
 
-        body = ttk.Frame(self, padding=8)
+        body = ttk.Frame(self, padding=(10, 8))
         body.pack(fill="both", expand=True)
 
+        # --- 左: 影像分頁 + 分割控制 ---
         left = ttk.Frame(body)
         left.pack(side="left", fill="both")
 
         self.tabs = ttk.Notebook(left)
-        self.tabs.pack(fill="both")
+        self.tabs.pack(fill="x")
         self.golden_tab = ttk.Frame(self.tabs)
         self.sample_tab = ttk.Frame(self.tabs)
-        self.tabs.add(self.golden_tab, text="標準品 (點擊分割 + 框選 ROI)")
-        self.tabs.add(self.sample_tab, text="樣品 (點擊分割)")
+        self.tabs.add(self.golden_tab, text="  步驟2: 標準品 (點擊分割 + 框選 ROI)  ")
+        self.tabs.add(self.sample_tab, text="  步驟3: 樣品 (點擊分割)  ")
         self.tabs.bind("<<NotebookTabChanged>>", self._on_tab_change)
 
-        # 兩個分頁共用同一個 canvas，切換分頁時重畫
         self.canvas = tk.Canvas(left, width=CANVAS_W, height=CANVAS_H,
                                 bg="#dddddd", cursor="cross")
-        self.canvas.pack(padx=4, pady=6)
+        self.canvas.pack(padx=2, pady=6)
         self.canvas.bind("<Button-1>", self._on_press)
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<Button-3>", self._on_right_click)
 
+        ttk.Label(left, foreground="#555", justify="left",
+                  text="左鍵=選取物體    右鍵=排除多餘區域 (可連續點)    "
+                       "選錯物體時按「切換候選 mask」").pack(anchor="w", padx=2)
+
         ctrl = ttk.Frame(left)
-        ctrl.pack(fill="x", padx=4)
-        ttk.Checkbutton(ctrl, text="框選 ROI 模式 (拖曳滑鼠框出比對區域)",
+        ctrl.pack(fill="x", padx=2, pady=(6, 0))
+        ttk.Button(ctrl, text="切換候選 mask", command=self._cycle_candidate).pack(side="left")
+        ttk.Button(ctrl, text="清除本張分割", command=self._clear_active).pack(side="left", padx=4)
+        ttk.Button(ctrl, text="另存本張輪廓/遮罩", command=self._save_active).pack(side="left")
+
+        roi_row = ttk.Frame(left)
+        roi_row.pack(fill="x", padx=2, pady=(8, 0))
+        ttk.Checkbutton(roi_row, text="步驟4: 框選 ROI 模式 (在標準品上拖曳出比對區域)",
                         variable=self.roi_mode).pack(side="left")
-        ttk.Button(ctrl, text="清除本張分割", command=self._clear_active).pack(side="right")
 
+        self.seg_info = ttk.Label(left, text="", justify="left", foreground="#333")
+        self.seg_info.pack(anchor="w", padx=2, pady=(6, 0))
+
+        # --- 右: 結果 ---
         right = ttk.Frame(body)
-        right.pack(side="left", fill="both", expand=True, padx=(8, 0))
+        right.pack(side="left", fill="both", expand=True, padx=(10, 0))
 
-        res_frame = ttk.LabelFrame(right, text="比對結果")
-        res_frame.pack(fill="both", expand=True)
-        self.result_canvas = tk.Canvas(res_frame, width=RESULT_CANVAS_W,
+        res = ttk.LabelFrame(right, text="步驟5: 比對結果", padding=6)
+        res.pack(fill="both", expand=True)
+        self.result_canvas = tk.Canvas(res, width=RESULT_CANVAS_W,
                                         height=RESULT_CANVAS_H, bg="white")
-        self.result_canvas.pack(padx=6, pady=6)
+        self.result_canvas.pack(padx=4, pady=4)
 
-        info = ttk.Frame(res_frame)
-        info.pack(fill="x", padx=6, pady=(0, 6))
-        self.loss_label = ttk.Label(info, text="損耗%: --", font=("Segoe UI", 22, "bold"))
+        info = ttk.Frame(res)
+        info.pack(fill="x", padx=4, pady=(4, 0))
+        self.loss_label = ttk.Label(info, text="損耗%: --", font=("Segoe UI", 24, "bold"))
         self.loss_label.pack(side="left")
         self.detail_label = ttk.Label(info, text="", justify="left")
         self.detail_label.pack(side="left", padx=20)
 
-        bottom = ttk.Frame(self, padding=8)
+        opt = ttk.LabelFrame(right, text="選項", padding=6)
+        opt.pack(fill="x", pady=(8, 0))
+        ttk.Label(opt, text="ROI 檔:").pack(side="left")
+        ttk.Entry(opt, textvariable=self.roi_path_var, width=26).pack(side="left", padx=4)
+        ttk.Button(opt, text="載入既有 ROI", command=self._load_roi).pack(side="left")
+        ttk.Label(opt, text="  對齊:").pack(side="left")
+        ttk.Combobox(opt, textvariable=self.method_var, values=["auto", "orb", "icp"],
+                     width=6, state="readonly").pack(side="left", padx=4)
+        ttk.Label(opt, text="  輸出:").pack(side="left")
+        ttk.Entry(opt, textvariable=self.out_path_var, width=24).pack(side="left", padx=4)
+
+        # --- 底部 ---
+        bottom = ttk.Frame(self, padding=(10, 6, 10, 10))
         bottom.pack(fill="x")
         self.run_button = ttk.Button(bottom, text="執行比對 (Run)", command=self._on_run)
         self.run_button.pack(side="left")
         ttk.Label(bottom, textvariable=self.status_var, foreground="#333").pack(side="left", padx=12)
 
     def _file_row(self, parent, label, var, command, row):
-        ttk.Label(parent, text=label, width=14).grid(row=row, column=0, sticky="w")
+        ttk.Label(parent, text=label, width=14).grid(row=row, column=0, sticky="w", pady=2)
         ttk.Entry(parent, textvariable=var).grid(row=row, column=1, sticky="we", padx=4)
         ttk.Button(parent, text="瀏覽", command=command).grid(row=row, column=2)
+
+    def _refresh_steps(self):
+        """更新頂端的步驟完成狀態，讓使用者一眼看出下一步該做什麼。"""
+        roi_ok = self.roi_rect_original is not None
+        marks = [
+            f"{DONE if self.golden.path and self.sample.path else TODO} 1.選影像",
+            f"{DONE if self.golden.segmented else TODO} 2.標準品分割",
+            f"{DONE if self.sample.segmented else TODO} 3.樣品分割",
+            f"{DONE if roi_ok else TODO} 4.框選ROI",
+            f"{DONE if self.last_summary else TODO} 5.執行比對",
+        ]
+        self.steps_var.set("     ".join(marks))
 
     # ------------------------------------------------------------------
     # 影像載入 + SAM2 embedding
@@ -175,8 +228,7 @@ class BladeInspectorGUI(tk.Tk):
         slot.path = path
         slot.image_bgr = img
         slot.embedding_ready = False
-        slot.click = None
-        slot.result = None
+        slot.reset_segmentation()
         (self.golden_path_var if slot is self.golden else self.sample_path_var).set(path)
 
         if slot is self.golden:
@@ -184,10 +236,10 @@ class BladeInspectorGUI(tk.Tk):
 
         self.tabs.select(self.golden_tab if slot is self.golden else self.sample_tab)
         self._render()
+        self._refresh_steps()
         self._prepare_embedding(slot)
 
     def _prepare_embedding(self, slot: _ImageSlot):
-        """為指定影像計算 SAM2 embedding (背景執行緒，避免卡住畫面)。"""
         if self._busy:
             messagebox.showinfo("請稍候", "另一張影像正在計算中，請稍候再試。")
             return
@@ -213,8 +265,9 @@ class BladeInspectorGUI(tk.Tk):
             return
         slot.embedding_ready = True
         self.segmenter._current_slot = slot
+        step = "步驟2" if slot is self.golden else "步驟3"
         self.status_var.set(
-            f"{slot.label}已就緒 (device={self.segmenter.device})，請左鍵點擊刀片進行分割。"
+            f"{step}: {slot.label}已就緒 (device={self.segmenter.device})，請左鍵點擊刀片。"
         )
 
     # ------------------------------------------------------------------
@@ -223,6 +276,7 @@ class BladeInspectorGUI(tk.Tk):
     def _on_tab_change(self, _event=None):
         self.active = self.golden if self.tabs.index("current") == 0 else self.sample
         self._render()
+        self._update_seg_info()
 
     def _render(self):
         slot = self.active
@@ -234,12 +288,16 @@ class BladeInspectorGUI(tk.Tk):
 
         vis = slot.image_bgr.copy()
         h, w = vis.shape[:2]
-        thickness = max(2, round(w / 400))
+        t = max(2, round(w / 400))
 
         if slot.result is not None:
-            cv2.drawContours(vis, [slot.result.contour_raw], -1, (0, 255, 0), thickness)
+            cv2.drawContours(vis, [slot.result.contour_raw], -1, (0, 255, 0), t)
         if slot.click is not None:
-            cv2.circle(vis, slot.click, thickness * 4, (0, 0, 255), -1)
+            cv2.circle(vis, slot.click, t * 4, (0, 0, 255), -1)
+        for p in slot.negative_points:
+            r = t * 4
+            cv2.line(vis, (p[0] - r, p[1] - r), (p[0] + r, p[1] + r), (255, 0, 255), t)
+            cv2.line(vis, (p[0] - r, p[1] + r), (p[0] + r, p[1] - r), (255, 0, 255), t)
 
         slot.display_scale = min(CANVAS_W / w, CANVAS_H / h)
         dw, dh = max(1, int(w * slot.display_scale)), max(1, int(h * slot.display_scale))
@@ -253,6 +311,20 @@ class BladeInspectorGUI(tk.Tk):
             s = slot.display_scale
             self._roi_canvas_id = self.canvas.create_rectangle(
                 x * s, y * s, (x + rw) * s, (y + rh) * s, outline="#ffcc00", width=2)
+
+    def _update_seg_info(self):
+        slot = self.active
+        if slot.result is None:
+            self.seg_info.config(text=f"{slot.label}: 尚未分割")
+            return
+        area = cv2.contourArea(slot.result.contour_raw)
+        n_cand = len(slot.result.all_masks) or 1
+        self.seg_info.config(
+            text=(f"{slot.label}: 輪廓點數={len(slot.result.contour)}  面積={area:.0f}px²  "
+                  f"score={slot.result.score:.4f}  "
+                  f"候選={slot.candidate_index + 1}/{n_cand}  "
+                  f"負向點={len(slot.negative_points)}")
+        )
 
     # ------------------------------------------------------------------
     # 滑鼠事件
@@ -273,6 +345,8 @@ class BladeInspectorGUI(tk.Tk):
         if not self._ready(slot):
             return
         slot.click = self._to_image_coords(event, slot)
+        slot.negative_points = []
+        slot.candidate_index = 0
         self._segment(slot)
 
     def _on_drag(self, event):
@@ -297,16 +371,24 @@ class BladeInspectorGUI(tk.Tk):
             return
         s = slot.display_scale
         self.roi_rect_original = (cx / s, cy / s, cw / s, ch / s)
+        self._refresh_steps()
         self.status_var.set(
-            "已框選 ROI: " + str(tuple(round(v, 1) for v in self.roi_rect_original)))
+            "步驟4完成，ROI = " + str(tuple(round(v, 1) for v in self.roi_rect_original)) +
+            "，可按「執行比對」。")
 
     def _on_right_click(self, event):
-        """右鍵 = 負向提示點，用來排除選取範圍中多餘的部分。"""
+        """右鍵 = 累加負向提示點，排除選取範圍中多餘的部分。"""
         slot = self.active
-        if slot.image_bgr is None or slot.click is None or not self._ready(slot):
+        if slot.image_bgr is None:
             return
-        neg = self._to_image_coords(event, slot)
-        self._segment(slot, negative=[neg])
+        if slot.click is None:
+            messagebox.showinfo("提示", "請先用左鍵點選要分割的刀片，再用右鍵排除多餘區域。")
+            return
+        if not self._ready(slot):
+            return
+        slot.negative_points.append(self._to_image_coords(event, slot))
+        slot.candidate_index = 0
+        self._segment(slot)
 
     def _ready(self, slot) -> bool:
         if self._busy or not slot.embedding_ready:
@@ -314,38 +396,96 @@ class BladeInspectorGUI(tk.Tk):
             return False
         return True
 
-    def _segment(self, slot: _ImageSlot, negative=None):
-        # 兩張影像共用一個 segmenter，切換影像時要重設 embedding
-        if getattr(self.segmenter, "_current_slot", None) is not slot:
-            self.status_var.set(f"切換到{slot.label}影像，重新計算 embedding...")
-            self.update_idletasks()
-            try:
-                self.segmenter.set_image(slot.image_bgr)
-                self.segmenter._current_slot = slot
-            except Exception as e:
-                messagebox.showerror("錯誤", f"切換影像失敗: {e}")
-                return
+    # ------------------------------------------------------------------
+    # 分割
+    # ------------------------------------------------------------------
+    def _ensure_embedding(self, slot) -> bool:
+        """兩張影像共用一個 predictor，切換影像時要重算 embedding。"""
+        if getattr(self.segmenter, "_current_slot", None) is slot:
+            return True
+        self.status_var.set(f"切換到{slot.label}影像，重新計算 embedding...")
+        self.update_idletasks()
+        try:
+            self.segmenter.set_image(slot.image_bgr)
+            self.segmenter._current_slot = slot
+            return True
+        except Exception as e:
+            messagebox.showerror("錯誤", f"切換影像失敗: {e}")
+            return False
+
+    def _segment(self, slot: _ImageSlot):
+        if not self._ensure_embedding(slot):
+            return
         try:
             slot.result = self.segmenter.segment_from_click(
-                slot.click[0], slot.click[1], negative_points=negative)
+                slot.click[0], slot.click[1], negative_points=slot.negative_points)
         except Exception as e:
             self.status_var.set(f"{slot.label}分割失敗: {e}")
             return
         self._render()
-        area = cv2.contourArea(slot.result.contour_raw)
+        self._update_seg_info()
+        self._refresh_steps()
+
+        nxt = ""
+        if not self.sample.segmented:
+            nxt = "  → 接著切到「步驟3: 樣品」分頁點擊刀片。"
+        elif self.roi_rect_original is None:
+            nxt = "  → 接著回標準品分頁，勾選「框選 ROI 模式」拖曳出比對區域。"
+        self.status_var.set(f"{slot.label}分割完成 (score={slot.result.score:.4f})。{nxt}")
+
+    def _cycle_candidate(self):
+        """在 SAM2 給出的多個候選 mask 之間切換 (選到錯物體時用)。"""
+        slot = self.active
+        if slot.result is None or not slot.result.all_masks:
+            messagebox.showinfo("提示", "目前沒有候選 mask，請先左鍵點擊分割。")
+            return
+        if not self._ensure_embedding(slot):
+            return
+
+        cands = slot.result.all_masks
+        slot.candidate_index = (slot.candidate_index + 1) % len(cands)
+        mask, score = cands[slot.candidate_index]
+        try:
+            new_result = self.segmenter.result_from_mask(mask, score)
+        except Exception as e:
+            self.status_var.set(f"切換候選 mask 失敗: {e}")
+            return
+        new_result.all_masks = cands
+        slot.result = new_result
+        self._render()
+        self._update_seg_info()
         self.status_var.set(
-            f"{slot.label}分割完成: 輪廓點數={len(slot.result.contour)}, "
-            f"面積={area:.0f}px^2, score={slot.result.score:.4f}"
-        )
+            f"{slot.label}已切換到候選 mask {slot.candidate_index + 1}/{len(cands)}。")
 
     def _clear_active(self):
         slot = self.active
-        slot.click = None
-        slot.result = None
+        slot.reset_segmentation()
         if slot is self.golden:
             self.roi_rect_original = None
         self._render()
+        self._update_seg_info()
+        self._refresh_steps()
         self.status_var.set(f"已清除{slot.label}的分割結果。")
+
+    def _save_active(self):
+        slot = self.active
+        if slot.result is None:
+            messagebox.showerror("錯誤", "目前沒有可儲存的分割結果。")
+            return
+        path = filedialog.asksaveasfilename(
+            title=f"另存{slot.label}輪廓框線圖", defaultextension=".png",
+            filetypes=[("PNG", "*.png")],
+            initialfile=f"{'golden' if slot is self.golden else 'sample'}_overlay.png",
+        )
+        if not path:
+            return
+        vis = slot.result.image.copy()
+        cv2.drawContours(vis, [slot.result.contour_raw], -1, (0, 255, 0),
+                          max(2, round(vis.shape[1] / 500)))
+        cv2.imwrite(path, vis)
+        mask_path = os.path.splitext(path)[0] + "_mask.png"
+        cv2.imwrite(mask_path, slot.result.mask)
+        self.status_var.set(f"已儲存: {path} 與 {mask_path}")
 
     # ------------------------------------------------------------------
     def _load_roi(self):
@@ -361,6 +501,7 @@ class BladeInspectorGUI(tk.Tk):
         self.roi_rect_original = tuple(roi.rect)
         self.tabs.select(self.golden_tab)
         self._render()
+        self._refresh_steps()
         self.status_var.set(f"已載入 ROI: {path}")
 
     # ------------------------------------------------------------------
@@ -370,18 +511,23 @@ class BladeInspectorGUI(tk.Tk):
         if self._running:
             return
         if self.golden.path is None or self.sample.path is None:
-            messagebox.showerror("錯誤", "請先選擇標準品與樣品影像。")
+            messagebox.showerror("錯誤", "步驟1未完成: 請先選擇標準品與樣品影像。")
             return
-        if self.golden.click is None or self.sample.click is None:
-            messagebox.showerror(
-                "錯誤", "請先在「標準品」與「樣品」兩個分頁各點擊一次刀片完成分割。")
+        if not self.golden.segmented:
+            messagebox.showerror("錯誤", "步驟2未完成: 請在「標準品」分頁左鍵點擊刀片完成分割。")
+            self.tabs.select(self.golden_tab)
+            return
+        if not self.sample.segmented:
+            messagebox.showerror("錯誤", "步驟3未完成: 請在「樣品」分頁左鍵點擊刀片完成分割。")
+            self.tabs.select(self.sample_tab)
             return
 
         roi_path = self.roi_path_var.get().strip() or None
-        roi_ready = (roi_path and os.path.exists(roi_path)) or self.roi_rect_original is not None
-        if not roi_ready:
+        if self.roi_rect_original is None and not (roi_path and os.path.exists(roi_path)):
             messagebox.showerror(
-                "錯誤", "請先勾選「框選 ROI 模式」並在標準品上拖曳框出比對區域，或載入既有 ROI。")
+                "錯誤", "步驟4未完成: 請勾選「框選 ROI 模式」並在標準品上拖曳出比對區域，"
+                        "或載入既有 ROI 檔。")
+            self.tabs.select(self.golden_tab)
             return
 
         self._running = True
@@ -407,12 +553,15 @@ class BladeInspectorGUI(tk.Tk):
     def _on_run_ok(self, summary: dict):
         self._running = False
         self.run_button.config(state="normal")
-        self.status_var.set("比對完成。")
+        self.last_summary = summary
+        self._refresh_steps()
+        self.status_var.set(f"比對完成，結果已存到 {summary['visualization']}")
+
         self.loss_label.config(text=f"損耗%: {summary['loss_percent']:.2f}%")
         self.detail_label.config(text=(
             f"對齊方法: {summary['alignment_method']}  (殘差 {summary['alignment_residual_px']:.2f}px)\n"
             f"缺陷區段數: {summary['n_defect_segments']}\n"
-            f"偏差面積: {summary['total_defect_area_px2']:.1f} px^2\n"
+            f"偏差面積: {summary['total_defect_area_px2']:.1f} px²\n"
             f"ROI 弧長: {summary['roi_arclength_px']:.1f} px"
         ))
         try:
@@ -426,13 +575,15 @@ class BladeInspectorGUI(tk.Tk):
         except Exception:
             pass
 
-        # 對齊殘差過大時提醒使用者，避免把「分割到錯物體」的結果誤當成真實損耗
+        # 殘差過大代表兩張輪廓沒真的對上，此時損耗% 不可信，主動提醒
         if summary["alignment_residual_px"] > 30:
             messagebox.showwarning(
                 "對齊殘差偏大",
                 f"對齊殘差 {summary['alignment_residual_px']:.1f}px 偏大，"
-                "損耗% 可能不可信。\n常見原因: 兩張圖分割到的不是同一個物體，"
-                "或拍攝角度差異過大。\n請確認兩張圖的綠色輪廓都正確框住刀片。"
+                f"損耗% ({summary['loss_percent']:.2f}%) 可能不可信。\n\n"
+                "常見原因: 兩張圖分割到的不是同一個物體，或拍攝角度差異過大。\n"
+                "請確認兩個分頁的綠色輪廓都正確框住刀片 "
+                "(可用「切換候選 mask」或右鍵排除修正)。"
             )
 
     def _on_run_err(self, error: Exception):

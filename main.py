@@ -18,7 +18,7 @@
         --roi roi_defs/blade_roi.json --roi-rect 100,50,80,200 \
         --out output/result.png
 
-    --golden-click 是「點在待測物體上」的座標，可先用 sam2_tool.py 互動式確認。
+    --golden-click 是「點在待測物體上」的座標，可先用 gui.py 點一下確認位置。
 
 用法 (合成測試圖，不需要 GPU/SAM2):
     python main.py --golden a.png --sample b.png --segmenter threshold \
@@ -1017,7 +1017,7 @@ def segment_images(golden_path: str, sample_path: str, segmenter: str = "sam2",
     if golden_click is None:
         raise ValueError(
             "使用 SAM2 分割時必須提供 --golden-click x,y (點在待測物體上的位置)。"
-            "可以先用 sam2_tool.py 互動式確認要點哪裡。"
+            "可以先用 gui.py 開圖點一下確認要點哪裡 (或直接用 GUI 跑完整流程)。"
         )
     if sample_click is None:
         sample_click = golden_click

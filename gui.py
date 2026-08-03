@@ -35,7 +35,8 @@ from PIL import Image, ImageTk
 
 import inspection
 import segment_cache
-from main import RoiDefinition, run_pipeline, auto_find_matching_object, DEFAULT_CONFIG
+from main import (RoiDefinition, run_pipeline, auto_find_matching_object, DEFAULT_CONFIG,
+                   imwrite_unicode)
 from sam2_segment import Sam2Segmenter, Sam2Config, load_image_bgr
 
 CANVAS_W, CANVAS_H = 660, 540
@@ -681,9 +682,15 @@ class BladeInspectorGUI(tk.Tk):
         vis = slot.result.image.copy()
         cv2.drawContours(vis, [slot.result.contour_raw], -1, (0, 255, 0),
                           max(2, round(vis.shape[1] / 500)))
-        cv2.imwrite(path, vis)
         mask_path = os.path.splitext(path)[0] + "_mask.png"
-        cv2.imwrite(mask_path, slot.result.mask)
+        try:
+            # cv2.imwrite 在路徑含中文時會靜默失敗 (回傳 False 但不丟例外)，
+            # 存檔對話框選到中文資料夾/檔名是很常見的操作，一定要用 unicode 安全版本。
+            imwrite_unicode(path, vis)
+            imwrite_unicode(mask_path, slot.result.mask)
+        except Exception as e:
+            messagebox.showerror("儲存失敗", f"寫入檔案失敗: {e}")
+            return
         self.status_var.set(f"已儲存: {path} 與 {mask_path}")
 
     def _on_segmenter_changed(self, event=None):

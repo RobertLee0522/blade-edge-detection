@@ -27,6 +27,18 @@ import numpy as np
 CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache", "segments")
 
 
+def _imread_unicode(path: str):
+    """cv2.imread 在路徑含中文時會靜默回傳 None，這裡繞過去。"""
+    try:
+        with open(path, "rb") as f:
+            buf = np.frombuffer(f.read(), dtype=np.uint8)
+    except OSError:
+        return None
+    if buf.size == 0:
+        return None
+    return cv2.imdecode(buf, cv2.IMREAD_COLOR)
+
+
 @dataclass
 class CachedSegmentResult:
     """
@@ -87,7 +99,7 @@ def load(key: str, image_path: str) -> Optional[CachedSegmentResult]:
         if mask is None or contour.size == 0:
             return None
 
-        image = cv2.imread(image_path, cv2.IMREAD_COLOR)
+        image = _imread_unicode(image_path)
         if image is None:
             return None
         if image.shape[:2] != mask.shape[:2]:

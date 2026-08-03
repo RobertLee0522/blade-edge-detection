@@ -100,7 +100,7 @@ def annotate_photo(golden_result, defect, loss, align_residual, out_path,
          for i, s in enumerate(defect.defect_segments, 1)]
     _banner(vis, lines)
 
-    cv2.imwrite(out_path, vis)
+    main.imwrite_unicode(out_path, vis)
     return out_path
 
 
@@ -114,7 +114,7 @@ def save_segmentation_check(golden_result, sample_result, out_path):
         panels.append(vis)
     h = min(p.shape[0] for p in panels)
     panels = [p[:h] for p in panels]
-    cv2.imwrite(out_path, np.hstack(panels))
+    main.imwrite_unicode(out_path, np.hstack(panels))
     return out_path
 
 

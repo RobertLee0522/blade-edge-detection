@@ -135,6 +135,17 @@ class MaskDiffConfig:
     min_thickness_k: float = 2.5
     # 只回報缺料(missing)還是連多料(extra)一起回報
     report_extra: bool = True
+
+    # 是否把偵測範圍限制在 roi (若有給的話)。預設 False: 遮罩相減本來就是為了
+    # 抓 ROI 以外的缺陷 (內部裂痕、ROI 外的缺角) 而做的，這是它相對於沿輪廓
+    # 掃描的優勢，不該預設關掉。設 True 才會把 ROI 弧線以外的差異區塊排除，
+    # 適合「已知某些區域 (溝槽、內凹) 不可能有缺陷、只想看某一段輪廓」的場景 ——
+    # 例如刀刃只有其中一段斜面是檢測重點，其餘造型不列入判定。
+    restrict_to_roi: bool = False
+    # restrict_to_roi=True 時，差異區塊的中心離 ROI 弧線的距離在此範圍內才算數
+    # (實際採用的容許距離取這個值與「區塊尺寸的一半」兩者較大者，較大的區塊
+    # 允許稍寬鬆一點，避免真的很大一塊缺角只因為中心點稍微偏遠就被排除)
+    roi_margin_px: float = 30.0
     # 判定 NG 的最小缺陷面積比例 (%)；0 表示只要有任何倖存區塊就 NG
     ng_area_percent: float = 0.0
 
@@ -187,6 +198,43 @@ class Config:
 
 
 DEFAULT_CONFIG = Config()
+
+
+# =============================================================================
+# 1b. Unicode 安全的影像讀寫
+# =============================================================================
+# cv2.imread()/imwrite_unicode() 在 Windows 上底層用窄字元 (narrow char) 開檔，
+# 路徑只要含中文/其他非 ASCII 字元就會直接失敗 —— 讀取回傳 None，
+# 寫入回傳 False，兩者都「不丟例外」。這個專案裡沒有任何地方檢查這兩個
+# 函式的回傳值，於是使用者看到的是「說存好了，其實什麼都沒寫」，
+# 或「找不到輪廓」這種語意不相關的下游錯誤，完全找不到真正原因。
+# 這裡改用 cv2.imencode/imdecode 配合一般 Python 檔案 I/O 繞過限制，
+# 全專案的讀寫都應該走這兩個函式，不要再直接呼叫 cv2.imread/cv2.imwrite。
+
+def imread_unicode(path: str, flags: int = cv2.IMREAD_COLOR) -> Optional[np.ndarray]:
+    """cv2.imread 的 Unicode 路徑安全版本。讀不到回傳 None (與 cv2.imread 行為一致)。"""
+    try:
+        with open(path, "rb") as f:
+            buf = np.frombuffer(f.read(), dtype=np.uint8)
+    except OSError:
+        return None
+    if buf.size == 0:
+        return None
+    return cv2.imdecode(buf, flags)
+
+
+def imwrite_unicode(path: str, img: np.ndarray) -> bool:
+    """cv2.imwrite 的 Unicode 路徑安全版本。失敗會丟例外，不會靜默吞掉。"""
+    ext = os.path.splitext(path)[1] or ".png"
+    ok, buf = cv2.imencode(ext, img)
+    if not ok:
+        raise IOError(f"影像編碼失敗 (副檔名 {ext}): {path}")
+    out_dir = os.path.dirname(path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(buf.tobytes())
+    return True
 
 
 # =============================================================================
@@ -457,7 +505,7 @@ def extract_contour(image_path_or_array, cfg: PreprocessConfig = None) -> Prepro
     cfg = cfg or DEFAULT_CONFIG.preprocess
 
     if isinstance(image_path_or_array, str):
-        image = cv2.imread(image_path_or_array, cv2.IMREAD_COLOR)
+        image = imread_unicode(image_path_or_array, cv2.IMREAD_COLOR)
         if image is None:
             raise FileNotFoundError(f"無法讀取影像: {image_path_or_array}")
     else:
@@ -1175,6 +1223,7 @@ class DiffBlob:
     in_roi: bool
     contour: np.ndarray        # 區塊外框，標準品原始座標系
     borderline: bool = False   # 最粗處仍在容差等級 -> 疑似對位誤差，不計入缺陷
+    out_of_scope: bool = False # cfg.restrict_to_roi=True 時，在 ROI 外 -> 不計入缺陷
 
 
 @dataclass
@@ -1193,21 +1242,32 @@ class MaskDiffResult:
 
     @property
     def missing_blobs(self) -> List["DiffBlob"]:
-        """真正認定為缺陷的缺料區塊 (已排除 borderline)。"""
-        return [b for b in self.blobs if b.kind == "missing" and not b.borderline]
+        """真正認定為缺陷的缺料區塊 (已排除 borderline 與範圍外)。"""
+        return [b for b in self.blobs
+                if b.kind == "missing" and not b.borderline and not b.out_of_scope]
 
     @property
     def borderline_blobs(self) -> List["DiffBlob"]:
         """疑似對位誤差的薄片: 有差異但薄到與錯位無法區分，單獨列出供人判斷。"""
-        return [b for b in self.blobs if b.kind == "missing" and b.borderline]
+        return [b for b in self.blobs
+                if b.kind == "missing" and b.borderline and not b.out_of_scope]
 
     @property
     def borderline_area_px2(self) -> float:
         return float(sum(b.area_px2 for b in self.borderline_blobs))
 
     @property
+    def out_of_scope_blobs(self) -> List["DiffBlob"]:
+        """落在偵測範圍 (ROI) 之外的差異區塊: 有差異，但依規則不列入判定。"""
+        return [b for b in self.blobs if b.kind == "missing" and b.out_of_scope]
+
+    @property
+    def out_of_scope_area_px2(self) -> float:
+        return float(sum(b.area_px2 for b in self.out_of_scope_blobs))
+
+    @property
     def extra_blobs(self) -> List["DiffBlob"]:
-        return [b for b in self.blobs if b.kind == "extra"]
+        return [b for b in self.blobs if b.kind == "extra" and not b.out_of_scope]
 
     @property
     def missing_area_px2(self) -> float:
@@ -1370,17 +1430,25 @@ def detect_defects_by_mask_diff(golden, sample, align_matrix: np.ndarray,
         cv2.MORPH_ELLIPSE, (2 * et + 1, 2 * et + 1))) > 0
 
     # ROI 矩形 (標準品原始座標系) -> 補邊座標系
-    roi_box = None
-    if roi is not None and getattr(roi, "rect", None):
-        rx, ry, rw, rh = roi.rect
-        roi_box = (rx + pad, ry + pad, rw, rh)
+    # ROI 的判定用「離 ROI 弧線的實際距離」，不是外框矩形 ——
+    # 一段斜的對角弧線，外框矩形會涵蓋一大片跟弧線本身完全無關的區域
+    # (實測: 一塊離弧線 82px 遠、明顯是別的地方的差異，因為落在寬鬆的外框
+    # 矩形內而被誤判成「在 ROI 內」)。改成量測到弧線折線本身的最近距離。
+    arc_pts_padded = None
+    if roi is not None and getattr(roi, "n_points", None):
+        roi_resampled, _ = canonical_resample(golden.contour, roi.n_points)
+        roi_indices = roi_index_slice(roi.n_points, roi.start_idx, roi.end_idx)
+        arc_pts_padded = roi_resampled[roi_indices] + [pad, pad]
 
     def _blob_in_roi(cx, cy, x, y, w, h):
-        if roi_box is None:
+        if arc_pts_padded is None:
             return True
-        bx, by, bw, bh = roi_box
-        # 矩形相交即算落在 ROI 內 (缺陷只要碰到框選區域就要算)
-        return not (x > bx + bw or x + w < bx or y > by + bh or y + h < by)
+        # 容許的離弧距離: 物體特徵尺度的一個合理比例，蓋得住真缺陷的深度，
+        # 又不會鬆到把別的區域也算進來。用區塊自身尺寸再加個底限，
+        # 較大的區塊 (可能是明顯的缺角) 容許稍寬鬆一點。
+        margin = max(cfg.roi_margin_px, 0.5 * max(w, h))
+        d = np.min(np.linalg.norm(arc_pts_padded - [cx, cy], axis=1))
+        return bool(d <= margin)
 
     def _build(kept, kind, mask_img):
         blobs = []
@@ -1407,26 +1475,29 @@ def detect_defects_by_mask_diff(golden, sample, align_matrix: np.ndarray,
             # 最粗處僅達容差等級 -> 與「邊界錯開一點」在幾何上無從區分
             borderline = (kind == "missing" and cfg.min_thickness_k > 0 and
                           thickness < cfg.min_thickness_k * tol)
+            in_roi = _blob_in_roi(cen[0], cen[1], x, y, w, h)
+            out_of_scope = bool(cfg.restrict_to_roi and arc_pts_padded is not None and not in_roi)
 
             blobs.append(DiffBlob(
-                kind=kind, borderline=borderline,
+                kind=kind, borderline=borderline, out_of_scope=out_of_scope,
                 category=("chip" if touches else "crack_or_hole") if kind == "missing" else "extra",
                 area_px2=area, bbox=(x, y, w, h),
                 centroid=(float(cen[0]), float(cen[1])),
                 max_thickness_px=thickness,
                 length_px=float(max(w, h)),
-                in_roi=_blob_in_roi(cen[0], cen[1], x, y, w, h),
+                in_roi=in_roi,
                 contour=contour_golden,
             ))
         return blobs
 
     blobs = _build(missing_kept, "missing", missing) + _build(extra_kept, "extra", extra)
-    blobs.sort(key=lambda b: (b.kind != "missing", b.borderline, -b.area_px2))
+    blobs.sort(key=lambda b: (b.kind != "missing", b.borderline or b.out_of_scope, -b.area_px2))
 
-    # borderline 的區塊不算缺陷，也不該塗在 missing 圖層上誤導人
+    # borderline / 範圍外的區塊不算缺陷，也不該塗在 missing/extra 圖層上誤導人
     for b in blobs:
-        if b.borderline and len(b.contour) >= 3:
-            cv2.drawContours(missing, [(b.contour + [pad, pad]).round().astype(np.int32)],
+        if (b.borderline or b.out_of_scope) and len(b.contour) >= 3:
+            layer = missing if b.kind == "missing" else extra
+            cv2.drawContours(layer, [(b.contour + [pad, pad]).round().astype(np.int32)],
                               -1, 0, thickness=cv2.FILLED)
 
     golden_area = float(np.count_nonzero(g))
@@ -1460,7 +1531,7 @@ def save_diff_debug_image(diff: MaskDiffResult, out_path: str) -> str:
                      f"tol={diff.tolerance_px:.1f}px",
                 (12, 34), 0.6, (255, 255, 255), 2)
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    cv2.imwrite(out_path, vis)
+    imwrite_unicode(out_path, vis)
     return out_path
 
 
@@ -1682,7 +1753,7 @@ def visualize_result(golden, sample, align_matrix: np.ndarray,
                         (10, yy + int(34 * s)), 0.8 * s, (0, 200, 255), max(2, int(2 * s)))
         vis = np.hstack([vis, panel])
 
-    cv2.imwrite(out_path, vis)
+    imwrite_unicode(out_path, vis)
     return out_path
 
 
@@ -2070,7 +2141,9 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
               f"(缺角 {len(diff.missing_blobs) - n_crack} / 裂痕或孔洞 {n_crack}), "
               f"多料 {diff.extra_area_px2:.0f}px^2"
               + (f", 另有 {len(diff.borderline_blobs)} 塊疑似對位誤差已排除"
-                 f" ({diff.borderline_area_px2:.0f}px^2)" if diff.borderline_blobs else ""))
+                 f" ({diff.borderline_area_px2:.0f}px^2)" if diff.borderline_blobs else "")
+              + (f", {len(diff.out_of_scope_blobs)} 塊在偵測範圍外已排除"
+                 f" ({diff.out_of_scope_area_px2:.0f}px^2)" if diff.out_of_scope_blobs else ""))
         for j, b in enumerate(diff.missing_blobs, 1):
             print(f"  - D{j}: {b.category}, 面積={b.area_px2:.0f}px^2, "
                   f"最粗={b.max_thickness_px:.1f}px, 長={b.length_px:.0f}px, "

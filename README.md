@@ -398,6 +398,7 @@ loss% = 缺損面積 / 標準品輪廓總面積 × 100
 | `mask_diff.min_blob_area_px2` | 差異區塊面積下限 (小於此值視為雜點)。**要抓更細的裂痕就調小這個** |
 | `mask_diff.min_core_area_px2` | 侵蝕後種子的面積下限 |
 | `mask_diff.min_thickness_k` | 缺陷最粗處至少要是容差的幾倍，不到的歸為 borderline。設 0 關閉 |
+| `mask_diff.restrict_to_roi` / `roi_margin_px` | 限制偵測範圍在 ROI 弧線附近 (見「限制偵測範圍」一節) |
 | `mask_diff.max_trusted_residual_px` / `_frac` | 超過就把結果標成 `UNRELIABLE` |
 | `preprocess.min_hole_area` | 內部裂痕/孔洞面積 ≥ 此值就不讓閉運算填掉 |
 
@@ -525,6 +526,44 @@ SAM2 在**全解析度**分割再縮到工作解析度：它內部固定跑 1024
 2. **樣品與標準品同一面朝上、同方向拍** —— 偏差在兩張上一致，相減時互相抵消
    （目前 466 是翻面拍的，程式會自動鏡射，但兩面的模具拔模角本來就可能略有差異）
 
+## 限制偵測範圍：只看某一段輪廓 (例如一段斜面)
+
+有些造型天生就不會有缺陷 (溝槽、內凹圓角這類功能性特徵)，讓它們一起參與
+判定只會製造假警報。可以把偵測範圍限制在標準品輪廓的某一段弧：
+
+**1. 畫出編號分段圖，指出範圍**
+
+```bash
+python inspection.py label-contour --name default
+```
+
+在 `golden_profiles/default/contour_labeled.png` 畫出整條輪廓，每小段標一個
+索引編號 (0 開始繞一圈)。看圖指出「從哪個編號到哪個編號」是要偵測的範圍。
+
+**2. 設定範圍**
+
+```bash
+python inspection.py set-roi 150 320 --name default
+```
+
+存到 `golden_profiles/default/roi.json`，同時輸出 `roi_preview.png`——
+紅線是實際會拿去偵測的範圍，**先看這張確認選對了**再繼續。之後這個標準品的
+所有檢測都只在紅線範圍內判定缺陷，範圍外的差異一律不算，但仍會在報告的
+「偵測範圍外」區塊列出來 (資訊不丟，只是不影響 verdict)。
+
+```bash
+python inspection.py clear-roi --name default    # 取消限制，改回看整條輪廓
+```
+
+### 範圍判定用「離弧線的實際距離」，不是外框矩形
+
+一開始的實作是拿 ROI 弧線的外框矩形做判斷，實測踩到坑：一段斜的對角弧線，
+外框矩形會涵蓋一大片跟弧線本身完全無關的區域。實測發現一塊離弧線 **82px**
+遠、明顯是別的地方 (內凹圓角) 的差異，因為落在寬鬆的外框矩形內而被誤判成
+「在範圍內」，變成新的假缺陷來源。改成量測差異區塊中心到 ROI 弧線折線本身
+的最近距離 (`mask_diff.roi_margin_px`，預設 30px，大區塊會再放寬到區塊尺寸
+的一半)，才真正只看那一段弧的附近。
+
 ## 分割結果快取 (`segment_cache.py`)
 
 同一張圖的邊框不會變，沒理由每次都重新分割一次。分割結果（mask + 輪廓 + score）
@@ -545,6 +584,19 @@ python main.py --golden g.jpg --sample s.jpg --clear-cache   # 清空快取
 `--no-cache` 可單次強制重新分割。GUI 上對應「沿用已存的邊框」勾選框與
 「清除邊框快取」按鈕：開啟曾經分割過的圖時會直接把邊框讀回來，
 不必再點一次也不必再等 SAM2 算一次，想重新分割就直接點擊影像或按「清除本張分割」。
+
+## Unicode 路徑安全讀寫
+
+`cv2.imread()`/`cv2.imwrite()` 在 Windows 上底層用窄字元開檔，路徑只要含
+**中文或其他非 ASCII 字元**就會直接失敗——讀取回傳 `None`，寫入回傳
+`False`，**兩者都不丟例外**。這個專案原本沒有任何地方檢查這兩個函式的
+回傳值，於是使用者看到的是「說存好了，其實什麼都沒寫」（例如 GUI 的輸出
+路徑指到中文資料夾），完全找不到真正原因。
+
+已改用 `main.imwrite_unicode()` / `main.imread_unicode()`（內部用
+`cv2.imencode`/`imdecode` 配合一般 Python 檔案 I/O 繞過限制）取代全專案
+所有直接呼叫 `cv2.imread`/`cv2.imwrite` 的地方，寫入失敗現在會**明確丟出
+例外**，不會再靜默放過。若要存到中文資料夾或中文檔名，現在可以正常運作。
 
 ## 已知限制 (原型階段)
 

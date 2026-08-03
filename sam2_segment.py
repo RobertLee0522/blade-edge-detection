@@ -43,8 +43,16 @@ def load_image_bgr(path: str) -> np.ndarray:
         pil_img = _ImageOps.exif_transpose(_Image.open(path)).convert("RGB")
         return cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
     except Exception:
-        # 沒有 EXIF 或 PIL 讀不了時，退回一般讀取方式
-        image = cv2.imread(path, cv2.IMREAD_COLOR)
+        # 沒有 EXIF 或 PIL 讀不了時，退回一般讀取方式。
+        # 不能直接用 cv2.imread(path) —— 它在 Windows 上路徑含中文會靜默回傳
+        # None，這裡改用 imencode/frombuffer 繞過去，避免真正的錯誤原因被
+        # 「無法讀取影像」這種語意不相關的訊息蓋掉。
+        try:
+            with open(path, "rb") as f:
+                buf = np.frombuffer(f.read(), dtype=np.uint8)
+            image = cv2.imdecode(buf, cv2.IMREAD_COLOR) if buf.size else None
+        except OSError:
+            image = None
         if image is None:
             raise FileNotFoundError(f"無法讀取影像: {path}")
         return image
@@ -349,9 +357,9 @@ if __name__ == "__main__":
     print(f"分割成功: 輪廓點數={len(result.contour)}, "
           f"面積={cv2.contourArea(result.contour_raw):.0f} px^2, score={result.score:.4f}")
 
-    from main import draw_contour_overlay
+    from main import draw_contour_overlay, imwrite_unicode
     vis = draw_contour_overlay(result.image, result.contour, color=(0, 255, 0), thickness=8)
     os.makedirs("output", exist_ok=True)
     out = "output/sam2_segment_debug.png"
-    cv2.imwrite(out, vis)
+    imwrite_unicode(out, vis)
     print(f"輪廓疊圖已存至 {out}")

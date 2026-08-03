@@ -23,7 +23,7 @@ import argparse
 import json
 import os
 import time
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, replace as _dc_replace
 from typing import List, Optional
 
 import cv2
@@ -205,7 +205,7 @@ def segment_one(image_path: str, segmenter: str = DEFAULT_SEGMENTER,
         from color_segment import segment_ceramic
         result = segment_ceramic(image_path, scale=scale)
     elif segmenter == "threshold":
-        img = cv2.imread(image_path, cv2.IMREAD_COLOR)
+        img = core.imread_unicode(image_path, cv2.IMREAD_COLOR)
         if img is None:
             raise FileNotFoundError(f"無法讀取影像: {image_path}")
         if scale != 1.0:
@@ -242,10 +242,15 @@ class GoldenProfile:
 
     # 執行期才載入 (不寫進 json)
     result: object = field(default=None, repr=False, compare=False)
+    # 偵測範圍限制 (例如「只看某一段斜面」)。存在獨立的 roi.json，
+    # 不是每個標準品都需要 —— 沒設定就是 None，代表整個輪廓都納入偵測
+    # (遮罩相減預設的行為: 連 ROI 外的缺陷也一起抓)。
+    roi: object = field(default=None, repr=False, compare=False)
 
     def to_dict(self):
         d = asdict(self)
         d.pop("result", None)
+        d.pop("roi", None)
         return d
 
 
@@ -253,6 +258,97 @@ def _profile_paths(name: str):
     d = os.path.join(PROFILE_DIR, name)
     return d, os.path.join(d, "profile.json"), os.path.join(d, "mask.png"), \
         os.path.join(d, "contour.npy"), os.path.join(d, "preview.png")
+
+
+def _roi_path(name: str) -> str:
+    return os.path.join(PROFILE_DIR, name, "roi.json")
+
+
+def save_roi_for_golden(name: str, roi: "core.RoiDefinition") -> str:
+    """把偵測範圍 (ROI) 掛到某個標準品檔上。之後這個標準品的所有檢測都只看這段輪廓。"""
+    p = _roi_path(name)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    roi.to_json(p)
+    return p
+
+
+def load_roi_for_golden(name: str) -> Optional["core.RoiDefinition"]:
+    p = _roi_path(name)
+    if not os.path.exists(p):
+        return None
+    return core.RoiDefinition.from_json(p)
+
+
+def clear_roi_for_golden(name: str) -> bool:
+    p = _roi_path(name)
+    if os.path.exists(p):
+        os.remove(p)
+        return True
+    return False
+
+
+def build_roi_from_labeled_range(profile: GoldenProfile, start: int, end: int,
+                                  label_n: int = 400,
+                                  n_points: int = None) -> "core.RoiDefinition":
+    """
+    把「輪廓標號圖」上使用者指出的索引範圍 (0~label_n-1) 轉成真正比對時用的
+    RoiDefinition (n_points=2000 的等弧長座標)。
+
+    為什麼不能直接乘比例: label_n 與 n_points 各自呼叫 canonical_resample 時，
+    「index 0 該對齊到哪個實體點」的判定 (角度最接近 0 的點) 在離散取樣下可能
+    差 1~2 個點。這裡改用最近點比對: 在 label_n 空間裡選出的實體座標，
+    到 n_points 空間裡找最近的索引，兩邊的物理位置才會真正對上，
+    不會因為取樣密度不同而picking錯地方。
+    """
+    n_points = n_points or core.DEFAULT_CONFIG.resample.n_points
+    contour = profile.result.contour
+    resampled_fine, centroid = core.canonical_resample(contour, n_points)
+    resampled_label, _ = core.canonical_resample(contour, label_n, centroid=centroid)
+
+    def _nearest(idx_label):
+        p = resampled_label[idx_label % label_n]
+        d = np.linalg.norm(resampled_fine - p, axis=1)
+        return int(np.argmin(d))
+
+    start_idx = _nearest(start)
+    end_idx = _nearest(end)
+
+    indices = core.roi_index_slice(n_points, start_idx, end_idx)
+    pts = resampled_fine[indices]
+    x0, y0 = pts.min(axis=0)
+    x1, y1 = pts.max(axis=0)
+
+    return core.RoiDefinition(
+        n_points=n_points, start_idx=start_idx, end_idx=end_idx,
+        rect=[float(x0), float(y0), float(x1 - x0), float(y1 - y0)],
+        image_size=list(profile.image_size),
+    )
+
+
+def render_roi_preview(profile: GoldenProfile, roi: "core.RoiDefinition") -> np.ndarray:
+    """把選定的 ROI 弧段疊在標準品照片上，用來確認選對範圍。"""
+    result = profile.result
+    resampled, _ = core.canonical_resample(result.contour, roi.n_points)
+    indices = core.roi_index_slice(roi.n_points, roi.start_idx, roi.end_idx)
+
+    vis = result.image.copy()
+    W = vis.shape[1]
+    s = float(np.clip(W / 1600.0, 0.6, 3.0))
+    full = resampled.astype(np.int32).reshape(-1, 1, 2)
+    cv2.polylines(vis, [full], True, (0, 160, 0), max(1, int(1.5 * s)), cv2.LINE_AA)
+
+    roi_pts = resampled[indices].astype(np.int32)
+    cv2.polylines(vis, [roi_pts.reshape(-1, 1, 2)], False, (0, 0, 255), max(2, int(4 * s)), cv2.LINE_AA)
+    for p, tag in ((roi_pts[0], "START"), (roi_pts[-1], "END")):
+        cv2.circle(vis, tuple(p), max(3, int(6 * s)), (0, 0, 255), -1, cv2.LINE_AA)
+        core._draw_label(vis, tag, tuple(p + [10, 0]), 0.6 * s, (0, 0, 255), max(2, int(2 * s)))
+
+    # 這行必須用 ASCII: OpenCV 內建字型畫不出中文，會變成一排問號
+    core._draw_label(
+        vis, f"ROI: index {roi.start_idx}-{roi.end_idx} / {roi.n_points}  "
+             f"(red = detection scope, only this arc is judged)",
+        (int(16 * s), int(40 * s)), 0.7 * s, (0, 0, 255), max(2, int(2 * s)))
+    return vis
 
 
 def register_golden(image_path: str, name: str = "default",
@@ -277,12 +373,14 @@ def register_golden(image_path: str, name: str = "default",
 
     d, pj, pm, pc, pp = _profile_paths(name)
     os.makedirs(d, exist_ok=True)
-    cv2.imwrite(pm, result.mask)
+    core.imwrite_unicode(pm, result.mask)
     np.save(pc, np.asarray(result.contour, dtype=np.float32))
-    cv2.imwrite(pp, core.draw_contour_overlay(result.image, result.contour,
+    core.imwrite_unicode(pp, core.draw_contour_overlay(result.image, result.contour,
                                                thickness=max(2, w // 400)))
     with open(pj, "w", encoding="utf-8") as f:
         json.dump(profile.to_dict(), f, ensure_ascii=False, indent=2)
+    # 重新 register 同名標準品不該把之前設好的偵測範圍洗掉
+    profile.roi = load_roi_for_golden(name)
     return profile
 
 
@@ -298,10 +396,10 @@ def load_golden(name: str = "default") -> GoldenProfile:
     with open(pj, "r", encoding="utf-8") as f:
         data = json.load(f)
 
-    mask = cv2.imread(pm, cv2.IMREAD_GRAYSCALE)
+    mask = core.imread_unicode(pm, cv2.IMREAD_GRAYSCALE)
     contour = np.load(pc).astype(np.float64)
 
-    image = cv2.imread(data["source_image"], cv2.IMREAD_COLOR)
+    image = core.imread_unicode(data["source_image"], cv2.IMREAD_COLOR)
     if image is None:
         raise FileNotFoundError(
             f"標準品原始照片不見了: {data['source_image']}\n"
@@ -316,7 +414,8 @@ def load_golden(name: str = "default") -> GoldenProfile:
         contour=contour, contour_raw=contour_raw, score=1.0)
 
     data.pop("result", None)
-    return GoldenProfile(result=result, **data)
+    data.pop("roi", None)
+    return GoldenProfile(result=result, roi=load_roi_for_golden(name), **data)
 
 
 def list_goldens() -> List[str]:
@@ -416,13 +515,17 @@ def _describe_position(cx, cy, bbox):
 
 
 def _make_profile_from_result(name: str, source_image: str, result,
-                               segmenter: str = "", scale: float = 1.0) -> GoldenProfile:
+                               segmenter: str = "", scale: float = 1.0,
+                               roi: Optional["core.RoiDefinition"] = None) -> GoldenProfile:
     """
     從已經算好的分割結果臨時組一個 GoldenProfile，不寫檔。
 
     給 GUI 用: GUI 已經把標準品分割好放在畫面上了 (使用者確認過的輪廓)，
     不需要、也不該重新走 register 那一套存檔流程，只是要借用同一套
     「對齊 -> 相減 -> 產報告」邏輯，所以在記憶體裡組一個等效的 profile。
+
+    roi: 若這個標準品在 golden_profiles/ 底下已經用 set-roi 設過偵測範圍
+    (例如只看某一段斜面)，GUI 端可以查出來一併帶進來，行為與 CLI 一致。
     """
     h, w = result.mask.shape[:2]
     x, y, bw, bh = cv2.boundingRect(result.contour_raw)
@@ -432,7 +535,7 @@ def _make_profile_from_result(name: str, source_image: str, result,
         mask_area_px2=float(np.count_nonzero(result.mask)),
         n_contour_points=int(len(result.contour)),
         image_size=[int(w), int(h)], bbox=[int(x), int(y), int(bw), int(bh)],
-        created_at=time.strftime("%Y-%m-%d %H:%M:%S"), result=result,
+        created_at=time.strftime("%Y-%m-%d %H:%M:%S"), result=result, roi=roi,
     )
 
 
@@ -444,8 +547,16 @@ def _run_inspection(profile: GoldenProfile, sample, sample_path: str,
     sample_used, M, p90, mirrored, align_method, align_res = align_to_golden(
         golden, sample, cfg.alignment, method=method, allow_mirror=allow_mirror)
 
+    # 標準品有設定偵測範圍 (例如「只看某一段斜面」) 就自動套用限制。
+    # cfg 可能是共用的 DEFAULT_CONFIG，不能直接改它的 mask_diff，
+    # 否則這個限制會滲漏到其他沒設 ROI 的標準品上。
+    mask_diff_cfg = cfg.mask_diff
+    if profile.roi is not None and not mask_diff_cfg.restrict_to_roi:
+        mask_diff_cfg = _dc_replace(mask_diff_cfg, restrict_to_roi=True)
+
     diff = core.detect_defects_by_mask_diff(
-        golden, sample_used, M, roi=None, cfg=cfg.mask_diff, alignment_residual_px=p90)
+        golden, sample_used, M, roi=profile.roi, cfg=mask_diff_cfg,
+        alignment_residual_px=p90)
 
     # 缺陷位置: 標準品座標系 -> 樣品座標系 (使用者是在樣品照片上看缺陷)
     inv = core.invert_affine(M)
@@ -514,18 +625,22 @@ def inspect_sample(sample_path: str, golden_name: str = "default",
 def inspect_from_results(golden_result, golden_path: str, sample_result, sample_path: str,
                           golden_name: str = "session", segmenter: str = "",
                           scale: float = 1.0, method: str = "auto",
-                          cfg: core.Config = None, allow_mirror: bool = True) -> InspectionResult:
+                          cfg: core.Config = None, allow_mirror: bool = True,
+                          roi: Optional["core.RoiDefinition"] = None) -> InspectionResult:
     """
     用已經算好的分割結果做檢測，不必先 register、也不會重新分割。
 
     給 GUI 用: 使用者已經在畫面上點擊確認過標準品/樣品的分割結果，
     這裡直接借用那兩個結果算對齊+相減+報告，確保「畫面上看到的輪廓」
     與「拿去比對、存檔的輪廓」永遠是同一個 (不會因為重算 SAM2 而跑掉)。
+
+    roi: 若這個標準品在 golden_profiles/<golden_name>/roi.json 已經設過偵測
+    範圍，呼叫端可用 load_roi_for_golden(golden_name) 查出來傳進來。
     """
     t0 = time.time()
     cfg = cfg or core.DEFAULT_CONFIG
     profile = _make_profile_from_result(golden_name, golden_path, golden_result,
-                                        segmenter, scale)
+                                        segmenter, scale, roi=roi)
     return _run_inspection(profile, sample_result, sample_path, golden_name,
                            method, cfg, allow_mirror, scale, t0)
 
@@ -631,6 +746,9 @@ def build_report_text(r: InspectionResult) -> str:
     A(f"標準品檔      : {r.golden_name}  (來源 {p.source_image})")
     A(f"分割方式      : {p.segmenter}    工作解析度: {p.scale}x -> "
       f"{p.image_size[0]}x{p.image_size[1]}")
+    if p.roi is not None:
+        A(f"偵測範圍      : 限制在輪廓 index {p.roi.start_idx}-{p.roi.end_idx}/{p.roi.n_points} "
+          f"(其餘範圍的差異一律不列入判定)")
     A(f"耗時          : {r.elapsed_s:.2f} 秒")
     A("")
 
@@ -690,6 +808,16 @@ def build_report_text(r: InspectionResult) -> str:
         for b in d.borderline_blobs:
             A(f"    - 面積 {b.area_px2:7.0f} px^2  最粗 {b.max_thickness_px:5.2f} px  "
               f"最長 {b.length_px:.0f} px")
+        A("")
+
+    if d.out_of_scope_blobs:
+        A(f"[偵測範圍外]  {len(d.out_of_scope_blobs)} 塊 "
+          f"共 {d.out_of_scope_area_px2:.0f} px^2 —— 已排除，不算缺陷")
+        A(f"  這片標準品設定只偵測指定的輪廓範圍 (例如某一段斜面)，範圍外的差異")
+        A(f"  一律不列入判定，即使實際存在也不影響 verdict。")
+        for b in d.out_of_scope_blobs:
+            A(f"    - 面積 {b.area_px2:7.0f} px^2  最粗 {b.max_thickness_px:5.2f} px  "
+              f"最長 {b.length_px:.0f} px  ({b.category})")
         A("")
 
     A("[多料區]  樣品比標準品多出來的部分，不計入損耗")
@@ -766,6 +894,13 @@ def build_report_dict(r: InspectionResult) -> dict:
             "items": [{"area_px2": b.area_px2, "max_width_px": round(b.max_thickness_px, 2),
                        "length_px": b.length_px} for b in d.borderline_blobs],
         },
+        "out_of_scope": {
+            "count": len(d.out_of_scope_blobs),
+            "area_px2": d.out_of_scope_area_px2,
+            "items": [{"area_px2": b.area_px2, "max_width_px": round(b.max_thickness_px, 2),
+                       "length_px": b.length_px, "category": b.category}
+                      for b in d.out_of_scope_blobs],
+        },
         "defects": r.defects,
         "files": r.files,
     }
@@ -795,24 +930,24 @@ def save_results(r: InspectionResult, out_root: str = RESULT_ROOT) -> Inspection
     overlay = render_overlay(r)
     files = {}
     files["overlay"] = path("overlay.png")
-    cv2.imwrite(files["overlay"], overlay)
+    core.imwrite_unicode(files["overlay"], overlay)
 
     files["diff"] = path("diff.png")
     core.save_diff_debug_image(r.diff, files["diff"])
 
     files["golden_mask"] = path("mask_golden.png")
-    cv2.imwrite(files["golden_mask"], r.diff.golden_mask)
+    core.imwrite_unicode(files["golden_mask"], r.diff.golden_mask)
     files["sample_mask"] = path("mask_sample_aligned.png")
-    cv2.imwrite(files["sample_mask"], r.diff.sample_mask_aligned)
+    core.imwrite_unicode(files["sample_mask"], r.diff.sample_mask_aligned)
     files["missing_mask"] = path("mask_missing.png")
-    cv2.imwrite(files["missing_mask"], r.diff.missing_mask)
+    core.imwrite_unicode(files["missing_mask"], r.diff.missing_mask)
 
     for i, d_ in enumerate(r.defects):
         crop = render_defect_crop(r, i, overlay)
         if crop is not None:
             k = f"defect_{d_['id']}"
             files[k] = path(f"{d_['id']}.png")
-            cv2.imwrite(files[k], crop)
+            core.imwrite_unicode(files[k], crop)
 
     files["report_txt"] = path("report.txt")
     files["report_json"] = path("report.json")
@@ -879,6 +1014,20 @@ def main():
 
     sub.add_parser("list", help="列出已建檔的標準品")
 
+    lc = sub.add_parser("label-contour", help="畫出標準品輪廓的編號分段圖，方便指出要限制的範圍")
+    lc.add_argument("--name", default="default")
+    lc.add_argument("--label-n", type=int, default=400, help="分段數 (數字越大越精細)")
+    lc.add_argument("--out", default=None, help="輸出路徑，預設 golden_profiles/<name>/contour_labeled.png")
+
+    sr = sub.add_parser("set-roi", help="把偵測範圍限制在輪廓的某一段 (例如指定的斜面)")
+    sr.add_argument("--name", default="default")
+    sr.add_argument("start", type=int, help="起始索引 (對應 label-contour 圖上的編號)")
+    sr.add_argument("end", type=int, help="結束索引 (沿 CCW 方向從 start 走到 end)")
+    sr.add_argument("--label-n", type=int, default=400, help="要跟畫圖時用的 --label-n 一致")
+
+    cr = sub.add_parser("clear-roi", help="取消某個標準品的偵測範圍限制 (改回看整條輪廓)")
+    cr.add_argument("--name", default="default")
+
     args = ap.parse_args()
 
     if args.cmd == "list":
@@ -889,9 +1038,60 @@ def main():
         print(f"已建檔的標準品 ({PROFILE_DIR}):")
         for n in names:
             p = load_golden(n)
+            roi_tag = (f"  ROI=[{p.roi.start_idx}-{p.roi.end_idx}/{p.roi.n_points}]"
+                      if p.roi is not None else "")
             print(f"  {n:16s} 面積={p.mask_area_px2:9.0f}px^2  "
                   f"輪廓點={p.n_contour_points:5d}  {p.segmenter}@{p.scale}  "
-                  f"{p.created_at}  {os.path.basename(p.source_image)}")
+                  f"{p.created_at}  {os.path.basename(p.source_image)}{roi_tag}")
+        return
+
+    if args.cmd == "label-contour":
+        profile = load_golden(args.name)
+        result = profile.result
+        resampled, centroid = core.canonical_resample(result.contour, args.label_n)
+        vis = result.image.copy()
+        W = vis.shape[1]
+        s = float(np.clip(W / 1600.0, 0.6, 3.0))
+        cv2.polylines(vis, [resampled.astype(np.int32).reshape(-1, 1, 2)], True,
+                      (0, 200, 0), max(1, int(1.5 * s)), cv2.LINE_AA)
+        tick = max(1, args.label_n // 40)
+        label_step = tick * 2
+        for i in range(0, args.label_n, tick):
+            p = resampled[i]
+            normal = p - centroid
+            normal = normal / (np.linalg.norm(normal) + 1e-9)
+            is_label = (i % label_step == 0)
+            color = (0, 140, 255) if is_label else (0, 200, 0)
+            r = max(3, int(4 * s)) if is_label else max(1, int(2 * s))
+            cv2.circle(vis, tuple(p.astype(int)), r, color, -1, cv2.LINE_AA)
+            if is_label:
+                pos = (p + normal * 20 * s).astype(int)
+                core._draw_label(vis, str(i), tuple(pos), 0.5 * s, (0, 140, 255), max(1, int(2 * s)))
+        out = args.out or os.path.join(PROFILE_DIR, args.name, "contour_labeled.png")
+        core.imwrite_unicode(out, vis)
+        print(f"[LabelContour] '{args.name}' 共 {args.label_n} 個索引點 (0~{args.label_n-1})，已存至 {out}")
+        print(f"  接著用: python inspection.py set-roi START END --name {args.name} "
+              f"--label-n {args.label_n}")
+        return
+
+    if args.cmd == "set-roi":
+        profile = load_golden(args.name)
+        roi = build_roi_from_labeled_range(profile, args.start, args.end, args.label_n)
+        path = save_roi_for_golden(args.name, roi)
+        preview = render_roi_preview(profile, roi)
+        preview_path = os.path.join(PROFILE_DIR, args.name, "roi_preview.png")
+        core.imwrite_unicode(preview_path, preview)
+        print(f"[SetRoi] 標準品 '{args.name}' 的偵測範圍已設定並存至 {path}")
+        print(f"  對應到比對用的座標系: index {roi.start_idx}-{roi.end_idx} / {roi.n_points}")
+        print(f"  確認圖: {preview_path}  <- 紅線是實際會拿去偵測的範圍，先看這張確認選對了")
+        print(f"  之後這個標準品的所有檢測都只會在紅線範圍內判定缺陷，其餘一律排除。")
+        return
+
+    if args.cmd == "clear-roi":
+        if clear_roi_for_golden(args.name):
+            print(f"[ClearRoi] 已取消 '{args.name}' 的偵測範圍限制，改回看整條輪廓。")
+        else:
+            print(f"[ClearRoi] '{args.name}' 本來就沒有設定偵測範圍。")
         return
 
     if args.cmd == "register":

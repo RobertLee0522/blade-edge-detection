@@ -96,6 +96,7 @@ class BladeInspectorGUI(tk.Tk):
         self._drag_start = None
         self._roi_canvas_id = None
         self._busy = False
+        self._pending_embed = None     # 等前一張算完要接著算的影像 (見 _prepare_embedding)
         self._running = False
         self.photo = None
         self.result_photo = None
@@ -325,7 +326,12 @@ class BladeInspectorGUI(tk.Tk):
             return
 
         if self._busy:
-            messagebox.showinfo("請稍候", "另一張影像正在計算中，請稍候再試。")
+            # 排隊，不要丟掉 —— 直接 return 的話這張圖的 embedding 永遠不會算，
+            # embedding_ready 卡在 False，之後點擊只會一直跳「SAM2 尚未準備完成」。
+            # 典型情境: 選完標準品 (模型還在載入) 馬上接著選樣品。
+            self._pending_embed = slot
+            self.status_var.set(
+                f"{slot.label}影像已排入佇列，等前一張算完就會自動接著算...")
             return
         self._busy = True
         first = not self.segmenter.is_loaded
@@ -344,6 +350,7 @@ class BladeInspectorGUI(tk.Tk):
     def _on_embed_done(self, slot: _ImageSlot, error):
         self._busy = False
         if error is not None:
+            self._pending_embed = None
             self.status_var.set("SAM2 初始化失敗。")
             messagebox.showerror("SAM2 初始化失敗", str(error))
             return
@@ -353,6 +360,11 @@ class BladeInspectorGUI(tk.Tk):
         self.status_var.set(
             f"{step}: {slot.label}已就緒 (device={self.segmenter.device})，請左鍵點擊刀片。"
         )
+
+        # 接著算排隊中的那一張 (通常是樣品)
+        pending, self._pending_embed = self._pending_embed, None
+        if pending is not None and pending is not slot and pending.image_bgr is not None:
+            self._prepare_embedding(pending)
 
     # ------------------------------------------------------------------
     # 分頁 / 顯示
@@ -481,10 +493,34 @@ class BladeInspectorGUI(tk.Tk):
         self._segment(slot)
 
     def _ready(self, slot) -> bool:
-        if self._busy or not slot.embedding_ready:
-            messagebox.showinfo("請稍候", "SAM2 尚未準備完成，請稍候再點擊。")
+        """
+        點擊前檢查這張圖的 SAM2 embedding 好了沒。
+
+        沒好的話不是直接擋掉就算了 —— 而是當場把它排/算出來。
+        以前只回 False 的版本會卡死: 只要 embedding 因為任何原因沒算成
+        (例如選圖時另一張正在計算)，這張圖就永遠停在「尚未準備完成」，
+        使用者怎麼點都沒反應，也沒有任何辦法補救。
+        """
+        if slot.embedding_ready and not self._busy:
+            return True
+
+        if slot.image_bgr is None:
+            messagebox.showinfo("請先選影像", f"請先選擇{slot.label}影像。")
             return False
-        return True
+
+        if self._busy:
+            self._pending_embed = slot
+            messagebox.showinfo(
+                "請稍候", f"另一張影像正在計算中，{slot.label}已排入佇列，"
+                          "算完會自動接著算，稍候再點擊即可。")
+            return False
+
+        # 沒在忙卻還沒好 -> 補算，讓使用者不必重新選圖也能救回來
+        self.status_var.set(f"{slot.label}的 embedding 尚未計算，正在補算...")
+        self._prepare_embedding(slot)
+        messagebox.showinfo("請稍候", f"正在計算{slot.label}影像的 SAM2 embedding，"
+                                      "完成後狀態列會提示，屆時再點擊。")
+        return False
 
     # ------------------------------------------------------------------
     # 分割

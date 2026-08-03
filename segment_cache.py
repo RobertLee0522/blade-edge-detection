@@ -91,8 +91,13 @@ def load(key: str, image_path: str) -> Optional[CachedSegmentResult]:
         if image is None:
             return None
         if image.shape[:2] != mask.shape[:2]:
-            # 影像尺寸和快取對不上 -> 快取無效
-            return None
+            # 分割常在縮小過的工作解析度上做 (原圖 4032x3024 跑 ICP 太慢)，
+            # 所以尺寸不同是正常的 —— 只要長寬比一致就把影像縮到遮罩的尺寸。
+            ih, iw = image.shape[:2]
+            mh, mw = mask.shape[:2]
+            if mh < 1 or mw < 1 or abs((iw / ih) - (mw / mh)) > 0.02:
+                return None      # 長寬比都對不上，這份快取不是這張圖的
+            image = cv2.resize(image, (mw, mh), interpolation=cv2.INTER_AREA)
 
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         contour_raw = contour.reshape(-1, 1, 2).round().astype(np.int32)

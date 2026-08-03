@@ -31,6 +31,9 @@ roi_defs/*
 # ---- 分割結果快取 (邊框資訊，可重新分割產生) ----
 cache/
 
+# ---- 標準品建檔 (可用 inspection.py register 重新產生) ----
+golden_profiles/
+
 # ---- 模型權重 (SAM2 checkpoint 約 900MB，絕不進版控) ----
 *.pt
 *.pth

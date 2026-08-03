@@ -150,6 +150,21 @@ def _segment_sam2(image_path: str, segmenter: str, scale: float, click=None):
                   f"       SAM2 可能沒抓到整片陶瓷，請看分割預覽圖確認，"
                   f"必要時用 --click x,y 手動指定點在物體上的位置。")
 
+    return downscale_result(result, scale, source_label=image_path)
+
+
+def downscale_result(result, scale: float, source_label: str = ""):
+    """
+    把分割結果縮小到工作解析度。
+
+    為什麼一定要縮小才能拿去做對齊: main.DEFAULT_CONFIG.alignment 裡的門檻
+    (icp_outlier_reject_distance=60px、ransac_reproj_threshold=5px 等) 都是
+    針對~750~1000px 寬的工作影像調的絕對像素值。手機照片動輒 3000~4000px 寬，
+    直接在全解析度下跑 ICP，這些門檻形同虛設 —— 60px 的外點剔除距離在
+    4000px 寬的影像上根本篩不掉任何東西，實測會讓對齊完全跑偏
+    (p90 從 2px 惡化到 135px)。SAM2 分割要在全解析度做才準，
+    但算完之後、要拿去對齊比對之前，一定要縮小。
+    """
     if scale == 1.0:
         return result
 
@@ -159,12 +174,18 @@ def _segment_sam2(image_path: str, segmenter: str, scale: float, click=None):
     mask = ((mask > 127) * 255).astype(np.uint8)
     cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     if not cnts:
-        raise RuntimeError(f"{image_path}: 縮到 {scale}x 之後遮罩空了，請調高 scale")
+        raise RuntimeError(f"{source_label}: 縮到 {scale}x 之後遮罩空了，請調高 scale")
     c = max(cnts, key=cv2.contourArea)
     return segment_cache.CachedSegmentResult(
         image=img, gray=cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), mask=mask,
         contour=c.reshape(-1, 2).astype(np.float64), contour_raw=c,
-        score=float(result.score), from_cache=False)
+        score=float(getattr(result, "score", 0.0)), from_cache=False)
+
+
+def auto_geometry_scale(result, max_dim: float = 1100.0) -> float:
+    """依影像最長邊算出合適的幾何工作解析度縮放倍率，封頂在 1.0 (不放大)。"""
+    h, w = result.mask.shape[:2]
+    return float(min(1.0, max_dim / max(h, w)))
 
 
 def segment_one(image_path: str, segmenter: str = DEFAULT_SEGMENTER,
@@ -394,21 +415,32 @@ def _describe_position(cx, cy, bbox):
     return float(fx), float(fy), zone
 
 
-def inspect_sample(sample_path: str, golden_name: str = "default",
-                    segmenter: str = None, scale: float = None,
-                    click=None, method: str = "auto", cfg: core.Config = None,
-                    allow_mirror: bool = True, use_cache: bool = True) -> InspectionResult:
-    """載入標準品檔 -> 分割樣品 -> 對齊 -> 相減 -> 算出每個缺陷的位置與大小。"""
-    t0 = time.time()
-    cfg = cfg or core.DEFAULT_CONFIG
-    profile = load_golden(golden_name)
+def _make_profile_from_result(name: str, source_image: str, result,
+                               segmenter: str = "", scale: float = 1.0) -> GoldenProfile:
+    """
+    從已經算好的分割結果臨時組一個 GoldenProfile，不寫檔。
+
+    給 GUI 用: GUI 已經把標準品分割好放在畫面上了 (使用者確認過的輪廓)，
+    不需要、也不該重新走 register 那一套存檔流程，只是要借用同一套
+    「對齊 -> 相減 -> 產報告」邏輯，所以在記憶體裡組一個等效的 profile。
+    """
+    h, w = result.mask.shape[:2]
+    x, y, bw, bh = cv2.boundingRect(result.contour_raw)
+    return GoldenProfile(
+        name=name, source_image=os.path.abspath(source_image),
+        segmenter=segmenter, scale=float(scale),
+        mask_area_px2=float(np.count_nonzero(result.mask)),
+        n_contour_points=int(len(result.contour)),
+        image_size=[int(w), int(h)], bbox=[int(x), int(y), int(bw), int(bh)],
+        created_at=time.strftime("%Y-%m-%d %H:%M:%S"), result=result,
+    )
+
+
+def _run_inspection(profile: GoldenProfile, sample, sample_path: str,
+                     golden_name: str, method: str, cfg: core.Config,
+                     allow_mirror: bool, scale: float, t0: float) -> InspectionResult:
+    """共用核心: 對齊 -> 相減 -> 算出每個缺陷的位置與大小，組成 InspectionResult。"""
     golden = profile.result
-
-    segmenter = segmenter or profile.segmenter
-    scale = profile.scale if scale is None else scale
-
-    sample = segment_one(sample_path, segmenter, scale, click, use_cache)
-
     sample_used, M, p90, mirrored, align_method, align_res = align_to_golden(
         golden, sample, cfg.alignment, method=method, allow_mirror=allow_mirror)
 
@@ -460,6 +492,42 @@ def inspect_sample(sample_path: str, golden_name: str = "default",
         sample_used=sample_used, golden=golden, profile=profile, defects=defects,
         elapsed_s=time.time() - t0,
     )
+
+
+def inspect_sample(sample_path: str, golden_name: str = "default",
+                    segmenter: str = None, scale: float = None,
+                    click=None, method: str = "auto", cfg: core.Config = None,
+                    allow_mirror: bool = True, use_cache: bool = True) -> InspectionResult:
+    """載入標準品檔 -> 分割樣品 -> 對齊 -> 相減 -> 算出每個缺陷的位置與大小。"""
+    t0 = time.time()
+    cfg = cfg or core.DEFAULT_CONFIG
+    profile = load_golden(golden_name)
+
+    segmenter = segmenter or profile.segmenter
+    scale = profile.scale if scale is None else scale
+
+    sample = segment_one(sample_path, segmenter, scale, click, use_cache)
+    return _run_inspection(profile, sample, sample_path, golden_name,
+                           method, cfg, allow_mirror, scale, t0)
+
+
+def inspect_from_results(golden_result, golden_path: str, sample_result, sample_path: str,
+                          golden_name: str = "session", segmenter: str = "",
+                          scale: float = 1.0, method: str = "auto",
+                          cfg: core.Config = None, allow_mirror: bool = True) -> InspectionResult:
+    """
+    用已經算好的分割結果做檢測，不必先 register、也不會重新分割。
+
+    給 GUI 用: 使用者已經在畫面上點擊確認過標準品/樣品的分割結果，
+    這裡直接借用那兩個結果算對齊+相減+報告，確保「畫面上看到的輪廓」
+    與「拿去比對、存檔的輪廓」永遠是同一個 (不會因為重算 SAM2 而跑掉)。
+    """
+    t0 = time.time()
+    cfg = cfg or core.DEFAULT_CONFIG
+    profile = _make_profile_from_result(golden_name, golden_path, golden_result,
+                                        segmenter, scale)
+    return _run_inspection(profile, sample_result, sample_path, golden_name,
+                           method, cfg, allow_mirror, scale, t0)
 
 
 # =============================================================================
@@ -709,6 +777,17 @@ def save_results(r: InspectionResult, out_root: str = RESULT_ROOT) -> Inspection
     out_dir = os.path.join(out_root, stem)
     os.makedirs(out_dir, exist_ok=True)
     r.out_dir = out_dir
+
+    # 先清掉這個樣品之前留下的檔案 —— 否則同一張樣品前後兩次檢測若缺陷數不同
+    # (例如調過門檻重跑)，上一次多出來的 _D3.png/_D4.png 會殘留，
+    # 讓人以為這次檢測也有那些缺陷。只清這個資料夾自己的檔，不動別的樣品。
+    prefix = f"{stem}_"
+    for name in os.listdir(out_dir):
+        if name.startswith(prefix):
+            try:
+                os.remove(os.path.join(out_dir, name))
+            except OSError:
+                pass
 
     def path(suffix):
         return os.path.join(out_dir, f"{stem}_{suffix}")

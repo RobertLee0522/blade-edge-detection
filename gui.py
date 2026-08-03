@@ -33,6 +33,7 @@ from tkinter import ttk, filedialog, messagebox
 import cv2
 from PIL import Image, ImageTk
 
+import inspection
 import segment_cache
 from main import RoiDefinition, run_pipeline, auto_find_matching_object, DEFAULT_CONFIG
 from sam2_segment import Sam2Segmenter, Sam2Config, load_image_bgr
@@ -774,13 +775,40 @@ class BladeInspectorGUI(tk.Tk):
     def _run_worker(self, golden, sample, roi_path, roi_rect, method, out_path,
                      gclick, gresult, sresult, segmenter):
         try:
+            captured = {}
             summary = run_pipeline(
                 golden_path=golden, sample_path=sample, roi_path=roi_path,
                 roi_rect=roi_rect, method=method, out_path=out_path,
                 segmenter=segmenter, golden_click=gclick,
                 golden_result=gresult, sample_result=sresult,
                 use_cache=self.use_cache_var.get(),
+                results_out=captured,
             )
+
+            # 另外把完整結果 (overlay/diff/遮罩/每個缺陷特寫/文字報告) 存到
+            # output/results/<樣品檔名>/ —— captured 裡是這次實際用掉的分割結果，
+            # 就算步驟3是自動比對出來的也一樣，保證存檔內容與畫面上看到的一致。
+            #
+            # 這裡要先縮小才能拿去對齊: GUI 的 SAM2 分割是在全解析度做的
+            # (手機照片動輒 3000~4000px 寬)，但 main.DEFAULT_CONFIG.alignment
+            # 的門檻是針對 ~750~1000px 工作影像調的絕對像素值，直接在全解析度
+            # 對齊實測會完全跑偏 (p90 從 2px 惡化到 135px)。只在這裡縮小、
+            # 不動 run_pipeline 本身的解析度，避免牽動 ROI 的座標系。
+            try:
+                gscale = inspection.auto_geometry_scale(captured["golden"])
+                g_small = inspection.downscale_result(captured["golden"], gscale, golden)
+                s_small = inspection.downscale_result(captured["sample"], gscale, sample)
+                report = inspection.inspect_from_results(
+                    g_small, golden, s_small, sample,
+                    golden_name="gui_session", segmenter=segmenter, scale=gscale,
+                    method=method)
+                inspection.save_results(report)
+                summary["report_dir"] = report.out_dir
+            except Exception as e:
+                # 這一步失敗不該讓整次比對白費 —— 畫面上的結果照樣顯示，
+                # 只是少了存檔的完整報告，印出來讓人知道就好。
+                print(f"[Report] 完整結果存檔失敗 (不影響本次顯示結果): {e}")
+
             self.after(0, self._on_run_ok, summary)
         except Exception as e:
             self.after(0, self._on_run_err, e)
@@ -790,7 +818,11 @@ class BladeInspectorGUI(tk.Tk):
         self.run_button.config(state="normal")
         self.last_summary = summary
         self._refresh_steps()
-        self.status_var.set(f"比對完成，結果已存到 {summary['visualization']}")
+        if summary.get("report_dir"):
+            self.status_var.set(f"比對完成，完整結果 (含文字報告) 已存到 {summary['report_dir']}")
+        else:
+            self.status_var.set(f"比對完成，結果已存到 {summary['visualization']} "
+                                "(完整報告存檔失敗，見終端機訊息)")
 
         # 主要數字改看遮罩相減的結果 (兩個對齊好的形狀直接相減，
         # 內部裂痕與 ROI 外的缺陷都算得到)，沿輪廓掃描的結果併列參考。

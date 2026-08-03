@@ -1976,12 +1976,18 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
                   roi_rect=None, method: str = "auto", out_path: str = "output/result.png",
                   cfg: Config = None, title_prefix: str = "",
                   segmenter: str = "sam2", golden_click=None, sample_click=None,
-                  golden_result=None, sample_result=None, use_cache: bool = True):
+                  golden_result=None, sample_result=None, use_cache: bool = True,
+                  results_out: dict = None):
     """
     一次跑完分割 -> ROI -> 對齊 -> 缺陷偵測 -> 損耗% -> 視覺化。
 
     golden_result / sample_result: 已算好的分割結果，給了就不重算
     (GUI 會用這個把畫面上確認過的輪廓直接帶進來，見 segment_images 說明)。
+
+    results_out: 給一個空 dict 進來，會被填入這次實際使用的中間物件
+    (golden/sample 分割結果、對齊矩陣、殘差)。summary 只回傳可序列化的數字，
+    但呼叫端 (例如要另外產生完整報告存檔) 有時需要原始物件本身，
+    用這個參數帶出去，不影響 summary 仍然是乾淨的 JSON。
     """
     cfg = cfg or DEFAULT_CONFIG
 
@@ -1991,6 +1997,9 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
         golden_result=golden_result, sample_result=sample_result,
         use_cache=use_cache,
     )
+    if results_out is not None:
+        results_out["golden"] = golden
+        results_out["sample"] = sample
 
     if roi_path and os.path.exists(roi_path):
         roi = RoiDefinition.from_json(roi_path)
@@ -2029,6 +2038,10 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
         align_matrix = best_align.matrix
 
     sample_contour_aligned = transform_points(sample.contour, align_matrix)
+
+    if results_out is not None:
+        results_out["align_matrix"] = align_matrix
+        results_out["align_residual"] = align_residual
 
     # --- 對位誤差改用不受缺陷汙染的分位數估計 ---
     # ICP/ORB 回報的殘差會被缺陷本身拉高 (樣品輪廓鑽進裂痕的那段沒有對應點)，

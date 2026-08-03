@@ -36,12 +36,136 @@ PROFILE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "golden_p
 RESULT_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output", "results")
 
 DEFAULT_SCALE = 0.25          # 4032x3024 原圖直接跑 ICP 太慢，1/4 已足夠解析缺角
-DEFAULT_SEGMENTER = "color"
+DEFAULT_SEGMENTER = "sam2"    # 彩色門檻會被陰影啃掉邊界，改用 SAM2 (見 README)
 
 
 # =============================================================================
 # 分割 (共用)
 # =============================================================================
+
+def rough_object_mask(image_bgr: np.ndarray) -> Optional[np.ndarray]:
+    """
+    用 LAB b* 暖色門檻粗略框出陶瓷片在哪。
+
+    這個粗遮罩只拿來「定位」，不拿來當結果 —— 它的邊界會被陰影啃掉幾個 px
+    (那正是改用 SAM2 的原因)，但「物體大致在哪、大概多大」非常可靠。
+    """
+    lab = cv2.cvtColor(cv2.GaussianBlur(image_bgr, (5, 5), 0), cv2.COLOR_BGR2LAB)
+    warmth = lab[:, :, 2].astype(np.int16) - 128
+    rough = ((warmth >= 4) * 255).astype(np.uint8)
+    rough = cv2.medianBlur(rough, 9)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    rough = cv2.morphologyEx(rough, cv2.MORPH_OPEN, k, iterations=2)
+
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(rough, 8)
+    if n <= 1:
+        return None
+    largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return ((labels == largest) * 255).astype(np.uint8)
+
+
+def auto_prompt_point(image_bgr: np.ndarray, rough: np.ndarray = None) -> tuple:
+    """
+    自動決定 SAM2 的提示點，不必人工點擊。
+
+    取粗遮罩距離轉換的最大值點 = 「離背景最遠的地方」，保證落在物體正中央的
+    實心處，不會壓到邊緣或內凹處。這樣就達成「只要載入照片就好」。
+    """
+    rough = rough_object_mask(image_bgr) if rough is None else rough
+    if rough is None:
+        h, w = image_bgr.shape[:2]
+        return (w // 2, h // 2)
+    dt = cv2.distanceTransform(rough, cv2.DIST_L2, 5)
+    y, x = np.unravel_index(int(np.argmax(dt)), dt.shape)
+    return (int(x), int(y))
+
+
+def _iou(a: np.ndarray, b: np.ndarray) -> float:
+    a, b = a > 0, b > 0
+    union = np.count_nonzero(a | b)
+    return float(np.count_nonzero(a & b) / union) if union else 0.0
+
+
+def _pick_whole_object(seg, result, rough: Optional[np.ndarray]):
+    """
+    從 SAM2 的候選 mask 裡挑出「整個物體」那一個。
+
+    為什麼需要這一步: 單一提示點對 SAM2 來說是有歧義的 —— 同一個點可以解讀成
+    「這個小凸點」「這一段」或「整片陶瓷」，所以它一次給 3 個不同粒度的候選。
+    預設挑自評分數最高者，實測會挑到只有 684px^2 的小碎塊 (整片是 120 萬 px^2)，
+    後面整條流程就全錯了。
+
+    這裡改用粗遮罩來裁決: 我們本來就知道物體大概在哪、大概多大，
+    挑與粗遮罩 IoU 最高的候選，就穩定地拿到整片。
+    """
+    cands = getattr(result, "all_masks", None)
+    if not cands or rough is None:
+        return result
+    best, best_iou = None, -1.0
+    for m, s in cands:
+        v = _iou(m, rough)
+        if v > best_iou:
+            best, best_iou, best_score = m, v, s
+    if best is None or _iou(result.mask, rough) >= best_iou:
+        return result
+    print(f"[SAM2] 候選 mask 改挑與粗遮罩最相符者 (IoU={best_iou:.3f})，"
+          f"原本自評分數最高的那個只有 "
+          f"{int(np.count_nonzero(result.mask))}px^2")
+    return seg.result_from_mask(best, float(best_score))
+
+
+def _segment_sam2(image_path: str, segmenter: str, scale: float, click=None):
+    """
+    用 SAM2 分割，然後縮到工作解析度。
+
+    為什麼在全解析度分割再縮小，而不是縮小後再分割: SAM2 內部固定跑 1024x1024，
+    給它原圖它的邊界精度大約是 ±2~4 個原圖像素，縮到 0.25x 之後只剩 ±1px 以內；
+    先縮小反而是把資訊丟掉之後才餵給模型。
+    """
+    from sam2_segment import load_image_bgr
+
+    image = load_image_bgr(image_path)
+    rough = rough_object_mask(image)
+    if click is None:
+        click = auto_prompt_point(image, rough)
+        print(f"[SAM2] 自動提示點 {click} (取暖色粗遮罩的最內部點，未使用人工點擊)")
+
+    if segmenter == "sam2_ultralytics":
+        from sam2_ultralytics import Sam2UltralyticsSegmenter
+        seg = Sam2UltralyticsSegmenter()
+    else:
+        from sam2_segment import get_shared_segmenter
+        seg = get_shared_segmenter()
+
+    seg.set_image(image)
+    result = seg.segment_from_click(int(click[0]), int(click[1]))
+    result = _pick_whole_object(seg, result, rough)
+    print(f"[SAM2] {os.path.basename(image_path)}: score={result.score:.4f}, "
+          f"遮罩面積={int(np.count_nonzero(result.mask))}px^2 (全解析度)")
+
+    if rough is not None:
+        iou = _iou(result.mask, rough)
+        if iou < 0.5:
+            print(f"[SAM2] *** 警告: 分割結果與粗定位遮罩只有 IoU={iou:.3f} ***\n"
+                  f"       SAM2 可能沒抓到整片陶瓷，請看分割預覽圖確認，"
+                  f"必要時用 --click x,y 手動指定點在物體上的位置。")
+
+    if scale == 1.0:
+        return result
+
+    img = cv2.resize(result.image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    mask = cv2.resize(result.mask, (img.shape[1], img.shape[0]),
+                       interpolation=cv2.INTER_AREA)
+    mask = ((mask > 127) * 255).astype(np.uint8)
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cnts:
+        raise RuntimeError(f"{image_path}: 縮到 {scale}x 之後遮罩空了，請調高 scale")
+    c = max(cnts, key=cv2.contourArea)
+    return segment_cache.CachedSegmentResult(
+        image=img, gray=cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), mask=mask,
+        contour=c.reshape(-1, 2).astype(np.float64), contour_raw=c,
+        score=float(result.score), from_cache=False)
+
 
 def segment_one(image_path: str, segmenter: str = DEFAULT_SEGMENTER,
                  scale: float = DEFAULT_SCALE, click=None, use_cache: bool = True):
@@ -67,17 +191,7 @@ def segment_one(image_path: str, segmenter: str = DEFAULT_SEGMENTER,
             img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
         result = core.extract_contour(img)
     elif segmenter in ("sam2", "sam2_ultralytics"):
-        if click is None:
-            raise ValueError("SAM2 分割需要 --click x,y 指定點在物體上的位置")
-        if segmenter == "sam2_ultralytics":
-            from sam2_ultralytics import Sam2UltralyticsSegmenter
-            seg = Sam2UltralyticsSegmenter()
-        else:
-            from sam2_segment import get_shared_segmenter
-            seg = get_shared_segmenter()
-        from sam2_segment import load_image_bgr
-        seg.set_image(load_image_bgr(image_path))
-        result = seg.segment_from_click(int(click[0]), int(click[1]))
+        result = _segment_sam2(image_path, segmenter, scale, click)
     else:
         raise ValueError(f"未知的 segmenter: {segmenter}")
 
@@ -499,6 +613,17 @@ def build_report_text(r: InspectionResult) -> str:
           f"垂直 {d_['relative_y'] * 100:.0f}%  ->  {d_['zone']}")
     A("")
 
+    if d.borderline_blobs:
+        A(f"[疑似對位誤差]  {len(d.borderline_blobs)} 塊 "
+          f"共 {d.borderline_area_px2:.0f} px^2 —— 已排除，不算缺陷")
+        A(f"  最粗處都不到容差的 {core.DEFAULT_CONFIG.mask_diff.min_thickness_k:.1f} 倍 "
+          f"({d.tolerance_px * core.DEFAULT_CONFIG.mask_diff.min_thickness_k:.1f} px)，")
+        A(f"  這種薄片和「邊界錯開一點」在幾何上無從區分，沒有證據說它是缺陷。")
+        for b in d.borderline_blobs:
+            A(f"    - 面積 {b.area_px2:7.0f} px^2  最粗 {b.max_thickness_px:5.2f} px  "
+              f"最長 {b.length_px:.0f} px")
+        A("")
+
     A("[多料區]  樣品比標準品多出來的部分，不計入損耗")
     A(f"  總面積     : {d.extra_area_px2:.0f} px^2  "
       f"({100.0 * d.extra_area_px2 / max(p.mask_area_px2, 1):.2f}% of 標準品)")
@@ -566,6 +691,12 @@ def build_report_dict(r: InspectionResult) -> dict:
             "n_defects": len(r.defects),
             "n_chips": sum(1 for x in r.defects if x["category"] == "chip"),
             "n_cracks": sum(1 for x in r.defects if x["category"] == "crack_or_hole"),
+        },
+        "borderline": {
+            "count": len(d.borderline_blobs),
+            "area_px2": d.borderline_area_px2,
+            "items": [{"area_px2": b.area_px2, "max_width_px": round(b.max_thickness_px, 2),
+                       "length_px": b.length_px} for b in d.borderline_blobs],
         },
         "defects": r.defects,
         "files": r.files,
@@ -647,7 +778,8 @@ def main():
     r.add_argument("image", help="標準品照片")
     r.add_argument("--name", default="default", help="標準品檔名 (預設 default)")
     r.add_argument("--segmenter", default=DEFAULT_SEGMENTER,
-                    choices=["color", "threshold", "sam2", "sam2_ultralytics"])
+                    choices=["sam2", "sam2_ultralytics", "color", "threshold"],
+                    help="預設 sam2 (不受陰影影響，且會自動決定提示點免點擊)")
     r.add_argument("--scale", type=float, default=DEFAULT_SCALE, help="工作解析度縮放")
     r.add_argument("--click", type=_parse_point, default=None, help="SAM2 用的點擊座標 x,y")
     r.add_argument("--roi-rect", type=_parse_rect, default=None, help="可選的 ROI x,y,w,h")

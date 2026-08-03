@@ -286,9 +286,12 @@ class Sam2Segmenter:
                 f"分割出的輪廓面積過小 (< {self.cfg.min_area_px2} px^2)，請換個位置點擊。"
             )
 
-        # 只保留最大連通區域，並填滿內部 (後續流程假設物體是實心的)
-        clean_mask = np.zeros_like(mask)
-        cv2.drawContours(clean_mask, [largest], -1, 255, thickness=cv2.FILLED)
+        # 只保留最大連通區域，但「不要」填滿內部 ——
+        # 填實心會把物體內部的裂痕/孔洞一起抹掉，那正是要偵測的缺陷。
+        # 用外輪廓當範圍去 AND 原遮罩，內部的洞就完整保留下來。
+        region = np.zeros_like(mask)
+        cv2.drawContours(region, [largest], -1, 255, thickness=cv2.FILLED)
+        clean_mask = cv2.bitwise_and(mask, region)
 
         gray = cv2.cvtColor(self._image_bgr, cv2.COLOR_BGR2GRAY)
         return SegmentResult(

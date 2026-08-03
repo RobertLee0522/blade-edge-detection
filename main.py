@@ -127,6 +127,12 @@ class MaskDiffConfig:
     open_kernel_px: int = 3
     # 區塊碰到標準品外緣多近就算「缺角」(否則歸類為內部裂痕/孔洞)
     edge_touch_px: float = 4.0
+
+    # 缺陷「最粗處」至少要是容差的幾倍，否則歸類為 borderline (疑似對位誤差)。
+    # 道理很簡單: 一塊差異區域如果最寬的地方也只有容差等級，那它和「邊界錯開
+    # 一點點」在幾何上根本沒有區別，沒有證據說它是缺陷。真的缺角/裂痕會在
+    # 某處明顯深過對位誤差。設 0 可關閉這個過濾。
+    min_thickness_k: float = 2.5
     # 只回報缺料(missing)還是連多料(extra)一起回報
     report_extra: bool = True
     # 判定 NG 的最小缺陷面積比例 (%)；0 表示只要有任何倖存區塊就 NG
@@ -1168,6 +1174,7 @@ class DiffBlob:
     length_px: float           # 區塊最長邊 (裂痕的長度)
     in_roi: bool
     contour: np.ndarray        # 區塊外框，標準品原始座標系
+    borderline: bool = False   # 最粗處仍在容差等級 -> 疑似對位誤差，不計入缺陷
 
 
 @dataclass
@@ -1186,7 +1193,17 @@ class MaskDiffResult:
 
     @property
     def missing_blobs(self) -> List["DiffBlob"]:
-        return [b for b in self.blobs if b.kind == "missing"]
+        """真正認定為缺陷的缺料區塊 (已排除 borderline)。"""
+        return [b for b in self.blobs if b.kind == "missing" and not b.borderline]
+
+    @property
+    def borderline_blobs(self) -> List["DiffBlob"]:
+        """疑似對位誤差的薄片: 有差異但薄到與錯位無法區分，單獨列出供人判斷。"""
+        return [b for b in self.blobs if b.kind == "missing" and b.borderline]
+
+    @property
+    def borderline_area_px2(self) -> float:
+        return float(sum(b.area_px2 for b in self.borderline_blobs))
 
     @property
     def extra_blobs(self) -> List["DiffBlob"]:
@@ -1387,8 +1404,12 @@ def detect_defects_by_mask_diff(golden, sample, align_matrix: np.ndarray,
             else:
                 contour_golden = np.zeros((0, 2), np.float64)
 
+            # 最粗處僅達容差等級 -> 與「邊界錯開一點」在幾何上無從區分
+            borderline = (kind == "missing" and cfg.min_thickness_k > 0 and
+                          thickness < cfg.min_thickness_k * tol)
+
             blobs.append(DiffBlob(
-                kind=kind,
+                kind=kind, borderline=borderline,
                 category=("chip" if touches else "crack_or_hole") if kind == "missing" else "extra",
                 area_px2=area, bbox=(x, y, w, h),
                 centroid=(float(cen[0]), float(cen[1])),
@@ -1400,7 +1421,13 @@ def detect_defects_by_mask_diff(golden, sample, align_matrix: np.ndarray,
         return blobs
 
     blobs = _build(missing_kept, "missing", missing) + _build(extra_kept, "extra", extra)
-    blobs.sort(key=lambda b: (b.kind != "missing", -b.area_px2))
+    blobs.sort(key=lambda b: (b.kind != "missing", b.borderline, -b.area_px2))
+
+    # borderline 的區塊不算缺陷，也不該塗在 missing 圖層上誤導人
+    for b in blobs:
+        if b.borderline and len(b.contour) >= 3:
+            cv2.drawContours(missing, [(b.contour + [pad, pad]).round().astype(np.int32)],
+                              -1, 0, thickness=cv2.FILLED)
 
     golden_area = float(np.count_nonzero(g))
 
@@ -2028,7 +2055,9 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
         print(f"[MaskDiff] 容差={diff.tolerance_px:.2f}px -> 缺料 {diff.missing_area_px2:.0f}px^2 "
               f"({diff.area_loss_percent:.2f}%), {len(diff.missing_blobs)} 個區塊 "
               f"(缺角 {len(diff.missing_blobs) - n_crack} / 裂痕或孔洞 {n_crack}), "
-              f"多料 {diff.extra_area_px2:.0f}px^2")
+              f"多料 {diff.extra_area_px2:.0f}px^2"
+              + (f", 另有 {len(diff.borderline_blobs)} 塊疑似對位誤差已排除"
+                 f" ({diff.borderline_area_px2:.0f}px^2)" if diff.borderline_blobs else ""))
         for j, b in enumerate(diff.missing_blobs, 1):
             print(f"  - D{j}: {b.category}, 面積={b.area_px2:.0f}px^2, "
                   f"最粗={b.max_thickness_px:.1f}px, 長={b.length_px:.0f}px, "
@@ -2088,6 +2117,8 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
                 for j, b in enumerate(diff.missing_blobs, 1)
             ],
             "diff_visualization": diff_path,
+            "diff_n_borderline": len(diff.borderline_blobs),
+            "diff_borderline_area_px2": diff.borderline_area_px2,
             "diff_trusted": diff.trusted,
             "diff_trust_limit_px": diff.trust_limit_px,
         })

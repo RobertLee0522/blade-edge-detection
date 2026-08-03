@@ -81,7 +81,7 @@ class BladeInspectorGUI(tk.Tk):
 
         self.golden_path_var = tk.StringVar()
         self.sample_path_var = tk.StringVar()
-        self.roi_path_var = tk.StringVar(value="roi_defs/blade_roi.json")
+        self.roi_path_var = tk.StringVar(value="golden_profiles/default/roi.json")
         self.out_path_var = tk.StringVar(value="output/result.png")
         self.method_var = tk.StringVar(value="auto")
         self.segmenter_var = tk.StringVar(value="sam2")
@@ -106,6 +106,9 @@ class BladeInspectorGUI(tk.Tk):
 
         self._build_layout()
         self._refresh_steps()
+        # 使用者常常只想丟缺陷圖進來，不想每次都重選+重點標準品——
+        # 若 golden_profiles/default 已經建檔過，開程式就直接把它當標準品用。
+        self._autoload_golden_profile()
 
     # ------------------------------------------------------------------
     # 版面
@@ -197,6 +200,7 @@ class BladeInspectorGUI(tk.Tk):
         opt.pack(fill="x", pady=(8, 0))
         ttk.Label(opt, text="ROI 檔:").pack(side="left")
         ttk.Entry(opt, textvariable=self.roi_path_var, width=26).pack(side="left", padx=4)
+        ttk.Button(opt, text="瀏覽...", command=self._browse_roi).pack(side="left")
         ttk.Button(opt, text="載入既有 ROI", command=self._load_roi).pack(side="left")
         ttk.Label(opt, text="  對齊:").pack(side="left")
         ttk.Combobox(opt, textvariable=self.method_var, values=["auto", "orb", "icp"],
@@ -242,6 +246,39 @@ class BladeInspectorGUI(tk.Tk):
     # ------------------------------------------------------------------
     # 影像載入 + SAM2 embedding
     # ------------------------------------------------------------------
+    def _autoload_golden_profile(self, name: str = "default") -> bool:
+        """
+        golden_profiles/<name> 已經用 inspection.py register 建檔過的話，
+        直接把它讀回來當標準品用 (影像/遮罩/輪廓都是建檔時存好的，不必重點)。
+        使用者只想丟缺陷圖進來看結果，不該每次開程式都要重選+重點標準品。
+
+        找不到檔案或讀取失敗都靜默跳過 (維持原本手動選標準品的流程)，
+        不彈錯誤視窗——這只是「有的話就順手用」，不是必要條件。
+        """
+        if self.golden.result is not None:
+            return True
+        try:
+            profile = inspection.load_golden(name)
+        except Exception as e:
+            print(f"[GoldenProfile] 沒有可自動載入的標準品檔 '{name}': {e}")
+            return False
+
+        self.golden.path = profile.source_image
+        self.golden.image_bgr = profile.result.image
+        self.golden.result = profile.result
+        self.golden.click = None
+        self.golden.negative_points = []
+        self.golden.candidate_index = 0
+        self.golden.embedding_ready = False
+        self.golden_path_var.set(profile.source_image)
+        if profile.roi is not None:
+            self.roi_rect_original = tuple(profile.roi.rect)
+        self._render()
+        self._refresh_steps()
+        self.status_var.set(
+            f"已自動載入建檔標準品 '{name}'，可直接選擇待測樣品影像。")
+        return True
+
     def _pick_image(self, slot: _ImageSlot):
         path = filedialog.askopenfilename(
             title=f"選擇{slot.label}影像",
@@ -254,6 +291,9 @@ class BladeInspectorGUI(tk.Tk):
         except Exception as e:
             messagebox.showerror("錯誤", f"無法讀取影像: {e}")
             return
+
+        if slot is self.sample:
+            self._autoload_golden_profile()
 
         slot.path = path
         slot.image_bgr = img
@@ -270,13 +310,42 @@ class BladeInspectorGUI(tk.Tk):
         if self._restore_from_cache(slot):
             self._render()
             self._refresh_steps()
-            if self.segmenter_var.get() in ("sam2", "sam2_ultralytics"):
+            # 樣品讀回快取邊框也算「已分割」——不該因為之前算過就跳過自動辨識，
+            # 否則使用者重新載入同一張缺陷圖時什麼都不會發生，看起來像沒反應。
+            # 這個判斷要在 _prepare_embedding() 之前做：那個函式一呼叫就會把
+            # self._busy 同步設成 True (背景執行緒才剛起步)，如果放在它後面，
+            # 下面的 not self._busy 永遠是 False，自動執行比對就再也不會被觸發。
+            auto_ran = False
+            if (slot is self.sample and self.golden.segmented
+                    and not self._busy and not self._running):
+                auto_ran = True
+                self._maybe_auto_run()
+            if not auto_ran and self.segmenter_var.get() in ("sam2", "sam2_ultralytics"):
                 self._prepare_embedding(slot)   # 仍先備好 embedding，方便使用者改點
             return
 
         self._render()
         self._refresh_steps()
+
+        # 樣品(缺陷圖)只要標準品已分割好，就不必手動點擊，直接背景自動比對。
+        if (slot is self.sample and self.golden.segmented
+                and self.segmenter_var.get() in ("sam2", "sam2_ultralytics")
+                and not self._busy and not self._running):
+            self._auto_match_sample()
+            return
+
         self._prepare_embedding(slot)
+
+    def _maybe_auto_run(self):
+        """樣品邊框已經有了 (無論是剛自動比對出來，還是從快取讀回來)，
+        ROI 也備妥的話就直接接著跑完整比對，不必再等使用者按「執行比對」。"""
+        roi_path = self.roi_path_var.get().strip() or None
+        roi_ready = self.roi_rect_original is not None or (roi_path and os.path.exists(roi_path))
+        if roi_ready:
+            self._on_run()
+        else:
+            self.status_var.set(
+                self.status_var.get() + "  → 接著回標準品分頁框選 ROI 或載入既有 ROI 檔。")
 
     # ------------------------------------------------------------------
     # 分割結果快取 (邊框資訊存檔，同一張圖不用重複檢測)
@@ -649,9 +718,10 @@ class BladeInspectorGUI(tk.Tk):
         self._render()
         self._update_seg_info()
         self._refresh_steps()
-        nxt = "  → 接著回標準品分頁框選 ROI。" if self.roi_rect_original is None else "  → 可以按「執行比對」了。"
+
         self.status_var.set(
-            f"自動比對成功: 從 {n_cand} 個候選中選出，對齊殘差 {residual:.2f}px。{nxt}")
+            f"自動比對成功: 從 {n_cand} 個候選中選出，對齊殘差 {residual:.2f}px。")
+        self._maybe_auto_run()
 
     def _clear_cache(self):
         n = segment_cache.clear()
@@ -722,6 +792,20 @@ class BladeInspectorGUI(tk.Tk):
         self._refresh_steps()
 
     # ------------------------------------------------------------------
+    def _browse_roi(self):
+        initial = os.path.dirname(self.roi_path_var.get().strip()) or "roi_defs"
+        if not os.path.isdir(initial):
+            initial = "."
+        path = filedialog.askopenfilename(
+            title="選擇 ROI 檔",
+            initialdir=initial,
+            filetypes=[("ROI JSON", "*.json"), ("所有檔案", "*.*")],
+        )
+        if not path:
+            return
+        self.roi_path_var.set(path)
+        self._load_roi()
+
     def _load_roi(self):
         path = self.roi_path_var.get().strip()
         if not path or not os.path.exists(path):
@@ -808,7 +892,7 @@ class BladeInspectorGUI(tk.Tk):
                 report = inspection.inspect_from_results(
                     g_small, golden, s_small, sample,
                     golden_name="gui_session", segmenter=segmenter, scale=gscale,
-                    method=method)
+                    method=method, roi=captured.get("roi"))
                 inspection.save_results(report)
                 summary["report_dir"] = report.out_dir
             except Exception as e:

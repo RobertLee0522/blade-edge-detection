@@ -30,7 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, replace as _dc_replace
 from typing import List, Optional
 
 import cv2
@@ -2089,6 +2089,9 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
             os.makedirs(os.path.dirname(roi_path) or ".", exist_ok=True)
             roi.to_json(roi_path)
 
+    if results_out is not None:
+        results_out["roi"] = roi
+
     # --- 對齊 (同時跑 ORB+RANSAC 與 PCA+ICP，自動比較挑選較穩定者) ---
     best_align, all_align = compare_and_align(
         sample.gray, golden.gray, sample.mask, golden.mask,
@@ -2132,8 +2135,13 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
     diff = None
     diff_path = None
     if cfg.mask_diff.enabled:
+        # 有帶 ROI 進來 (拖曳框選 / 讀取既有 roi.json) 就代表使用者只想看那段範圍，
+        # 否則遮罩相減預設連 ROI 外的缺陷都一起抓，使用者會覺得 ROI 完全沒生效。
+        mask_diff_cfg = cfg.mask_diff
+        if roi is not None and not mask_diff_cfg.restrict_to_roi:
+            mask_diff_cfg = _dc_replace(mask_diff_cfg, restrict_to_roi=True)
         diff = detect_defects_by_mask_diff(
-            golden, sample, align_matrix, roi=roi, cfg=cfg.mask_diff,
+            golden, sample, align_matrix, roi=roi, cfg=mask_diff_cfg,
             alignment_residual_px=robust_res)
         n_crack = sum(1 for b in diff.missing_blobs if b.category == "crack_or_hole")
         print(f"[MaskDiff] 容差={diff.tolerance_px:.2f}px -> 缺料 {diff.missing_area_px2:.0f}px^2 "

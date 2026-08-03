@@ -15,13 +15,15 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from main import PreprocessResult
+from main import PreprocessResult, restore_internal_holes
 from sam2_segment import load_image_bgr
 
 
 # LAB b* 減 128 後的門檻: >= 此值視為「暖色 = 陶瓷片」
 CERAMIC_B_THRESHOLD = 4
 MORPH_KERNEL = 15
+# 內部裂痕/孔洞面積大於此值就保留 (小於的視為分割雜訊)
+CRACK_MIN_AREA = 150
 
 
 def segment_ceramic(path: str, scale: float = 0.25,
@@ -51,7 +53,11 @@ def segment_ceramic(path: str, scale: float = 0.25,
         raise RuntimeError(f"{path}: 找不到任何暖色區域，請調整 b_threshold")
     largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
     mask = ((labels == largest) * 255).astype(np.uint8)
+    before_close = mask
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=3)
+    # 15px kernel 跑 3 次會把陶瓷片內部的裂痕整條填掉，
+    # 這裡把「完全被材料包圍」且夠大的洞挖回來，否則裂痕根本進不了後面的比對。
+    mask = restore_internal_holes(mask, before_close, CRACK_MIN_AREA)
 
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     if not contours:

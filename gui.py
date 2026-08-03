@@ -33,6 +33,7 @@ from tkinter import ttk, filedialog, messagebox
 import cv2
 from PIL import Image, ImageTk
 
+import segment_cache
 from main import RoiDefinition, run_pipeline, auto_find_matching_object, DEFAULT_CONFIG
 from sam2_segment import Sam2Segmenter, Sam2Config, load_image_bgr
 
@@ -83,6 +84,8 @@ class BladeInspectorGUI(tk.Tk):
         self.method_var = tk.StringVar(value="auto")
         self.segmenter_var = tk.StringVar(value="sam2")
         self.roi_mode = tk.BooleanVar(value=False)
+        # 邊框資訊快取: 同一張圖分割過就存起來，下次開同一張圖直接讀回來
+        self.use_cache_var = tk.BooleanVar(value=True)
         self.status_var = tk.StringVar(value="步驟1: 請先選擇標準品與待測樣品影像。")
         self.steps_var = tk.StringVar()
 
@@ -197,6 +200,9 @@ class BladeInspectorGUI(tk.Tk):
                      width=6, state="readonly").pack(side="left", padx=4)
         ttk.Label(opt, text="  輸出:").pack(side="left")
         ttk.Entry(opt, textvariable=self.out_path_var, width=24).pack(side="left", padx=4)
+        ttk.Checkbutton(opt, text="沿用已存的邊框", variable=self.use_cache_var).pack(
+            side="left", padx=(10, 0))
+        ttk.Button(opt, text="清除邊框快取", command=self._clear_cache).pack(side="left", padx=4)
         ttk.Label(opt, text="  分割:").pack(side="left")
         self.seg_combo = ttk.Combobox(
             opt, textvariable=self.segmenter_var,
@@ -256,9 +262,45 @@ class BladeInspectorGUI(tk.Tk):
             self.roi_rect_original = None
 
         self.tabs.select(self.golden_tab if slot is self.golden else self.sample_tab)
+
+        # 同一張圖上次已經分割過就直接把邊框讀回來，不必再點一次、也不必再算一次。
+        if self._restore_from_cache(slot):
+            self._render()
+            self._refresh_steps()
+            if self.segmenter_var.get() in ("sam2", "sam2_ultralytics"):
+                self._prepare_embedding(slot)   # 仍先備好 embedding，方便使用者改點
+            return
+
         self._render()
         self._refresh_steps()
         self._prepare_embedding(slot)
+
+    # ------------------------------------------------------------------
+    # 分割結果快取 (邊框資訊存檔，同一張圖不用重複檢測)
+    # ------------------------------------------------------------------
+    def _cache_key(self, slot: _ImageSlot):
+        return segment_cache.make_key(slot.path, self.segmenter_var.get(), "gui")
+
+    def _restore_from_cache(self, slot: _ImageSlot) -> bool:
+        if not self.use_cache_var.get() or not slot.path:
+            return False
+        hit = segment_cache.load(self._cache_key(slot), slot.path)
+        if hit is None:
+            return False
+        slot.result = hit
+        slot.candidate_index = 0
+        self._update_seg_info()
+        self.status_var.set(
+            f"{slot.label}: 已讀回上次存下來的邊框 (輪廓點數={len(hit.contour)})，"
+            "不需要重新分割。要重新分割就直接點擊影像，或按「清除分割」。"
+        )
+        return True
+
+    def _store_to_cache(self, slot: _ImageSlot):
+        if not self.use_cache_var.get() or slot.result is None or not slot.path:
+            return
+        segment_cache.save(self._cache_key(slot), slot.result, slot.path,
+                           self.segmenter_var.get(), note=slot.label)
 
     def _prepare_embedding(self, slot: _ImageSlot):
         seg_mode = self.segmenter_var.get()
@@ -272,6 +314,7 @@ class BladeInspectorGUI(tk.Tk):
                 else: # threshold
                     from main import extract_contour
                     slot.result = extract_contour(slot.path)
+                self._store_to_cache(slot)
                 self.status_var.set(f"{slot.label}分割完成 ({seg_mode})。")
                 self._render()
                 self._update_seg_info()
@@ -469,6 +512,7 @@ class BladeInspectorGUI(tk.Tk):
         except Exception as e:
             self.status_var.set(f"{slot.label}分割失敗: {e}")
             return
+        self._store_to_cache(slot)
         self._render()
         self._update_seg_info()
         self._refresh_steps()
@@ -502,6 +546,7 @@ class BladeInspectorGUI(tk.Tk):
             return
         new_result.all_masks = cands
         slot.result = new_result
+        self._store_to_cache(slot)
         self._render()
         self._update_seg_info()
         self.status_var.set(
@@ -562,12 +607,17 @@ class BladeInspectorGUI(tk.Tk):
         self.sample.negative_points = []
         self.sample.candidate_index = 0
 
+        self._store_to_cache(self.sample)
         self._render()
         self._update_seg_info()
         self._refresh_steps()
         nxt = "  → 接著回標準品分頁框選 ROI。" if self.roi_rect_original is None else "  → 可以按「執行比對」了。"
         self.status_var.set(
             f"自動比對成功: 從 {n_cand} 個候選中選出，對齊殘差 {residual:.2f}px。{nxt}")
+
+    def _clear_cache(self):
+        n = segment_cache.clear()
+        self.status_var.set(f"已清除 {n} 個邊框快取檔。下次開圖會重新分割。")
 
     def _clear_active(self):
         slot = self.active
@@ -693,6 +743,7 @@ class BladeInspectorGUI(tk.Tk):
                 roi_rect=roi_rect, method=method, out_path=out_path,
                 segmenter=segmenter, golden_click=gclick,
                 golden_result=gresult, sample_result=sresult,
+                use_cache=self.use_cache_var.get(),
             )
             self.after(0, self._on_run_ok, summary)
         except Exception as e:
@@ -705,13 +756,34 @@ class BladeInspectorGUI(tk.Tk):
         self._refresh_steps()
         self.status_var.set(f"比對完成，結果已存到 {summary['visualization']}")
 
-        self.loss_label.config(text=f"損耗%: {summary['loss_percent']:.2f}%")
-        self.detail_label.config(text=(
-            f"對齊方法: {summary['alignment_method']}  (殘差 {summary['alignment_residual_px']:.2f}px)\n"
-            f"缺陷區段數: {summary['n_defect_segments']}\n"
-            f"偏差面積: {summary['total_defect_area_px2']:.1f} px²\n"
-            f"ROI 弧長: {summary['roi_arclength_px']:.1f} px"
-        ))
+        # 主要數字改看遮罩相減的結果 (兩個對齊好的形狀直接相減，
+        # 內部裂痕與 ROI 外的缺陷都算得到)，沿輪廓掃描的結果併列參考。
+        headline = summary.get("diff_area_loss_percent", summary["loss_percent"])
+        verdict = summary.get("verdict", "")
+        self.loss_label.config(
+            text=f"{verdict}  損耗%: {headline:.2f}%",
+            foreground={"NG": "#c00", "OK": "#080"}.get(verdict, "#e07000"))
+
+        lines = [f"對齊方法: {summary['alignment_method']}  "
+                 f"(殘差 {summary['alignment_residual_px']:.2f}px)"]
+        if summary.get("diff_trusted") is False:
+            lines.insert(0, "⚠ 兩個形狀沒有對上，下面的數值不可信 "
+                            f"(對位誤差 {summary.get('robust_residual_px', 0):.1f}px > "
+                            f"上限 {summary.get('diff_trust_limit_px', 0):.1f}px)")
+        if "diff_n_regions" in summary:
+            lines += [
+                f"遮罩相減: {summary['diff_n_regions']} 個缺陷區塊 "
+                f"(缺角 {summary['diff_n_chips']} / 裂痕或孔洞 {summary['diff_n_cracks']})",
+                f"缺料面積: {summary['diff_missing_area_px2']:.0f} px²  "
+                f"最粗 {summary['diff_max_width_px']:.1f} px  "
+                f"容差 {summary['diff_tolerance_px']:.1f} px",
+            ]
+        lines += [
+            f"沿輪廓掃描: {summary['n_defect_segments']} 段, "
+            f"損耗 {summary['loss_percent']:.2f}%, "
+            f"最深 {summary['max_defect_depth_px']:.1f} px",
+        ]
+        self.detail_label.config(text="\n".join(lines))
         try:
             img = Image.open(summary["visualization"]).convert("RGB")
             w, h = img.size
@@ -723,11 +795,14 @@ class BladeInspectorGUI(tk.Tk):
         except Exception:
             pass
 
-        # 殘差過大代表兩張輪廓沒真的對上，此時損耗% 不可信，主動提醒
-        if summary["alignment_residual_px"] > 30:
+        # 殘差過大代表兩張輪廓沒真的對上，此時損耗% 不可信，主動提醒。
+        # 看的是 robust 版本 —— 平均殘差會被缺陷本身拉高，用它會對正常的
+        # 「有大缺陷但對得很準」誤報。
+        res = summary.get("robust_residual_px", summary["alignment_residual_px"])
+        if res > 30:
             messagebox.showwarning(
                 "對齊殘差偏大",
-                f"對齊殘差 {summary['alignment_residual_px']:.1f}px 偏大，"
+                f"對齊殘差 {res:.1f}px 偏大，"
                 f"損耗% ({summary['loss_percent']:.2f}%) 可能不可信。\n\n"
                 "常見原因: 兩張圖分割到的不是同一個物體，或拍攝角度差異過大。\n"
                 "請確認兩個分頁的綠色輪廓都正確框住刀片 "

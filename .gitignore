@@ -28,6 +28,9 @@ roi_defs/*
 !test_data/.gitkeep
 !roi_defs/.gitkeep
 
+# ---- 分割結果快取 (邊框資訊，可重新分割產生) ----
+cache/
+
 # ---- 模型權重 (SAM2 checkpoint 約 900MB，絕不進版控) ----
 *.pt
 *.pth

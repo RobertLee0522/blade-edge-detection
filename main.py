@@ -53,6 +53,8 @@ class PreprocessConfig:
     morph_open_iter: int = 1
     morph_close_iter: int = 2
     min_contour_area: float = 500.0
+    # 物體內部的洞 (裂痕/孔洞) 面積大於此值就保留下來，不要被閉運算填掉
+    min_hole_area: float = 60.0
 
 
 @dataclass
@@ -97,6 +99,49 @@ class DefectDetectionConfig:
 
 
 @dataclass
+class MaskDiffConfig:
+    """
+    遮罩相減偵測: 把對齊後的兩張實心遮罩直接相減，差在哪就是缺陷在哪。
+
+    為什麼要有這個: 沿輪廓法向量掃描只看得到「外緣輪廓的位移」，
+    對於 (a) 沒有貫穿到外緣的內部裂痕/孔洞、(b) 細長但很深的裂縫、
+    (c) ROI 範圍以外的缺陷，統統看不到。遮罩相減沒有這些盲點。
+    """
+    enabled: bool = True
+
+    # 對位容差 (像素): 邊界上小於此距離的差異視為對齊/分割誤差，不算缺陷。
+    tolerance_px: float = 2.0
+    # 容差會跟著實際對齊殘差走: tol = max(tolerance_px, residual_k * 對齊殘差)
+    residual_k: float = 1.5
+    # 容差上限，避免殘差爆掉時把真缺陷一起吃掉
+    max_tolerance_px: float = 12.0
+
+    # 差異區塊的面積下限 (像素^2)，小於此值視為雜點
+    min_blob_area_px2: float = 80.0
+    # 「核心種子」面積下限: 侵蝕掉容差後仍要留下這麼多面積，才承認是真缺陷。
+    # 這一步是關鍵 —— 對齊誤差造成的是沿整圈邊界的一層薄邊，侵蝕後會整條消失；
+    # 真裂痕就算很細，只要夠長夠深，核心仍然留得下來。
+    min_core_area_px2: float = 10.0
+
+    # 形態學清理 kernel (去單像素雜點)，0 = 不做
+    open_kernel_px: int = 3
+    # 區塊碰到標準品外緣多近就算「缺角」(否則歸類為內部裂痕/孔洞)
+    edge_touch_px: float = 4.0
+    # 只回報缺料(missing)還是連多料(extra)一起回報
+    report_extra: bool = True
+    # 判定 NG 的最小缺陷面積比例 (%)；0 表示只要有任何倖存區塊就 NG
+    ng_area_percent: float = 0.0
+
+    # --- 結果可信度把關 ---
+    # 遮罩相減的前提是「兩個形狀真的對得上」。對不上的時候，整圈邊界都會變成
+    # 一堆假缺陷，數字看起來很嚇人但完全沒有意義。所以先檢查對位誤差:
+    # 對位誤差 > max(絕對下限, 物體尺度 * 比例) 就把結果標成不可信，
+    # 寧可說「這兩張沒對上」，也不要報一個錯的損耗%。
+    max_trusted_residual_px: float = 8.0
+    max_trusted_residual_frac: float = 0.02   # 相對於 sqrt(標準品面積)
+
+
+@dataclass
 class EvaluationConfig:
     # "contour_area" (預設): 缺損面積 / 標準品輪廓總面積 * 100
     #     -> 物理意義明確「這片刀比標準品少了百分之幾的材料」，沒有任何假設常數
@@ -130,6 +175,7 @@ class Config:
     resample: ResampleConfig = field(default_factory=ResampleConfig)
     alignment: AlignmentConfig = field(default_factory=AlignmentConfig)
     defect: DefectDetectionConfig = field(default_factory=DefectDetectionConfig)
+    mask_diff: MaskDiffConfig = field(default_factory=MaskDiffConfig)
     evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
     auto_match: AutoMatchConfig = field(default_factory=AutoMatchConfig)
 
@@ -367,8 +413,38 @@ def _clean_mask(mask: np.ndarray, cfg: PreprocessConfig) -> np.ndarray:
     if cfg.morph_open_iter > 0:
         cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_OPEN, kernel, iterations=cfg.morph_open_iter)
     if cfg.morph_close_iter > 0:
+        before = cleaned
         cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, kernel, iterations=cfg.morph_close_iter)
+        # 閉運算會把內部裂痕填成實心，把夠大的洞挖回來 (見 restore_internal_holes)
+        cleaned = restore_internal_holes(cleaned, before, cfg.min_hole_area)
     return cleaned
+
+
+def restore_internal_holes(closed: np.ndarray, before_close: np.ndarray,
+                            min_area: float = 60.0) -> np.ndarray:
+    """
+    把閉運算(CLOSE)不小心填掉的裂痕/孔洞還原回來。
+
+    為什麼需要: CLOSE 是用來補平分割雜訊的鋸齒邊，但它同時也會把「比 kernel 窄」
+    的縫隙全部填成實心 —— 一條 5px 寬的裂痕正好就是這種東西，直接被抹掉，
+    後面再怎麼比對都不可能找得到它。這是原本嚴重裂痕檢測不出來的主因之一。
+
+    區分真假的依據是面積: CLOSE 修掉的邊緣鋸齒是零碎的小塊 (通常 < 60px^2)，
+    而一條值得報的裂痕面積遠大於此。所以比較 CLOSE 前後的差異，
+    凡是面積 >= min_area 的區域就判定是真缺陷，挖回去；其餘保留 CLOSE 的修補。
+
+    注意「貫穿到外緣的裂痕」也要還原 —— 它同樣是缺陷，只是形狀上是個窄凹口。
+    """
+    filled_in = cv2.bitwise_and(closed, cv2.bitwise_not(before_close))
+    if not filled_in.any():
+        return closed
+
+    out = closed.copy()
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(filled_in, 8)
+    for i in range(1, n):
+        if stats[i, cv2.CC_STAT_AREA] >= min_area:
+            out[labels == i] = 0
+    return out
 
 
 def extract_contour(image_path_or_array, cfg: PreprocessConfig = None) -> PreprocessResult:
@@ -407,8 +483,12 @@ def extract_contour(image_path_or_array, cfg: PreprocessConfig = None) -> Prepro
             "請嘗試切換 config.preprocess.invert_binary (True/False) 後重試。"
         )
 
-    clean_mask = np.zeros_like(mask)
-    cv2.drawContours(clean_mask, [largest], -1, 255, thickness=cv2.FILLED)
+    # 只保留最大物體，但「不要」把輪廓填成實心 ——
+    # 填實心會抹掉物體內部的裂痕/孔洞，那正是要偵測的缺陷。
+    # 用外輪廓當範圍去 AND 原遮罩，內部的洞就完整保留下來。
+    region = np.zeros_like(mask)
+    cv2.drawContours(region, [largest], -1, 255, thickness=cv2.FILLED)
+    clean_mask = cv2.bitwise_and(mask, region)
 
     contour_pts = largest.reshape(-1, 2).astype(np.float64)
 
@@ -1073,6 +1153,291 @@ def detect_defects(golden_contour: np.ndarray, sample_contour_aligned: np.ndarra
 
 
 # =============================================================================
+# 6b. 模組 4b: 遮罩相減偵測 (兩個對齊好的輪廓直接相減)
+# =============================================================================
+
+@dataclass
+class DiffBlob:
+    """一塊差異區域。"""
+    kind: str                  # "missing" (缺料) / "extra" (多料)
+    category: str              # "chip" (缺角，接觸外緣) / "crack_or_hole" (內部裂痕/孔洞)
+    area_px2: float
+    bbox: tuple                # (x, y, w, h)，位於「補邊後的標準品座標系」
+    centroid: tuple
+    max_thickness_px: float    # 區塊內切圓直徑 = 最粗的地方
+    length_px: float           # 區塊最長邊 (裂痕的長度)
+    in_roi: bool
+    contour: np.ndarray        # 區塊外框，標準品原始座標系
+
+
+@dataclass
+class MaskDiffResult:
+    golden_mask: np.ndarray            # 補邊後的標準品實心遮罩
+    sample_mask_aligned: np.ndarray    # 對齊到標準品座標系後的樣品遮罩
+    missing_mask: np.ndarray           # 缺料 (標準品有、樣品沒有)
+    extra_mask: np.ndarray             # 多料 (樣品有、標準品沒有)
+    blobs: List[DiffBlob]
+    tolerance_px: float
+    pad: int
+    golden_area_px2: float
+    residual_px: float = 0.0        # 實際採用的對位誤差 (p90)
+    trusted: bool = True            # 兩個形狀有沒有真的對上
+    trust_limit_px: float = 0.0     # 判定可信與否的門檻
+
+    @property
+    def missing_blobs(self) -> List["DiffBlob"]:
+        return [b for b in self.blobs if b.kind == "missing"]
+
+    @property
+    def extra_blobs(self) -> List["DiffBlob"]:
+        return [b for b in self.blobs if b.kind == "extra"]
+
+    @property
+    def missing_area_px2(self) -> float:
+        return float(sum(b.area_px2 for b in self.missing_blobs))
+
+    @property
+    def extra_area_px2(self) -> float:
+        return float(sum(b.area_px2 for b in self.extra_blobs))
+
+    @property
+    def area_loss_percent(self) -> float:
+        denom = self.golden_area_px2 if self.golden_area_px2 > 1e-9 else 1.0
+        return 100.0 * self.missing_area_px2 / denom
+
+    @property
+    def max_thickness_px(self) -> float:
+        return max((b.max_thickness_px for b in self.missing_blobs), default=0.0)
+
+
+def _keep_components_with_seed(full: np.ndarray, seed: np.ndarray,
+                                min_area: float):
+    """
+    形態學重建: 保留 full 之中「含有 seed 像素」且面積夠大的連通塊，
+    回傳 (清理後的遮罩, [每塊的 stats])。
+
+    為什麼要這樣做而不是直接對 full 侵蝕: 侵蝕會把缺陷本身縮小，
+    面積與深度都會低估。改成用侵蝕結果當「種子」判斷真假，
+    真的缺陷則以完整原始形狀回報。
+    """
+    n, labels, stats, centroids = cv2.connectedComponentsWithStats(full, 8)
+    out = np.zeros_like(full)
+    kept = []
+    for i in range(1, n):
+        area = stats[i, cv2.CC_STAT_AREA]
+        if area < min_area:
+            continue
+        comp = labels == i
+        if not seed[comp].any():
+            continue                      # 只是對齊誤差造成的薄邊，整條被容差吃掉
+        out[comp] = 255
+        kept.append((i, stats[i], centroids[i], comp))
+    return out, kept
+
+
+def _aligned_mask_pair(golden, sample, align_matrix: np.ndarray, pad: int = 64,
+                        open_kernel_px: int = 0):
+    """把兩張遮罩放到同一個 (補過邊的) 標準品座標系上。回傳 (golden_mask, sample_mask)。"""
+    gmask = ((np.asarray(golden.mask) > 0) * 255).astype(np.uint8)
+    smask = ((np.asarray(sample.mask) > 0) * 255).astype(np.uint8)
+
+    gh, gw = gmask.shape[:2]
+    H, W = gh + 2 * pad, gw + 2 * pad
+    g = np.zeros((H, W), np.uint8)
+    g[pad:pad + gh, pad:pad + gw] = gmask
+
+    T = np.array([[1.0, 0.0, pad], [0.0, 1.0, pad]])       # 平移到補邊後的畫布
+    M = compose_affine(T, align_matrix)                    # 樣品 -> 補邊標準品
+    s = cv2.warpAffine(smask, to_2x3(M), (W, H), flags=cv2.INTER_NEAREST, borderValue=0)
+    s = ((s > 127) * 255).astype(np.uint8)
+
+    if open_kernel_px >= 3:
+        k = open_kernel_px | 1
+        ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        g = cv2.morphologyEx(g, cv2.MORPH_OPEN, ker)
+        s = cv2.morphologyEx(s, cv2.MORPH_OPEN, ker)
+    return g, s
+
+
+def _boundary(mask: np.ndarray) -> np.ndarray:
+    return cv2.morphologyEx(mask, cv2.MORPH_GRADIENT,
+                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+
+
+def robust_boundary_residual(golden, sample, align_matrix: np.ndarray,
+                              percentile: float = 90.0) -> float:
+    """
+    量「兩個形狀對得有多準」，而且不會被缺陷本身汙染。
+
+    為什麼不直接用 compare_and_align 回報的殘差: 那個殘差是輪廓點到輪廓點的
+    平均距離，樣品輪廓一旦鑽進裂痕裡，那些點在標準品上根本沒有對應點，
+    距離動輒好幾十 px，整個平均就被拉高。而缺陷偵測的門檻又是跟著殘差走的
+    —— 結果變成「缺陷越嚴重 -> 殘差越大 -> 門檻越高 -> 越測不到」，
+    本末倒置，嚴重裂痕反而被自己的存在給藏起來。
+
+    改用「標準品邊界上每一點到樣品邊界的距離」的分位數。缺陷只佔邊界的一小段
+    (半徑 22px 的缺角在 1400 點的輪廓上也才約 3%)，取 p90 既避開缺陷的汙染，
+    又能反映刀尖/刀跟這種「相似轉換補不完」的系統性偏差 —— 中位數會低估它，
+    導致兩端沿著邊界留下一整條假缺陷。
+    """
+    g, s = _aligned_mask_pair(golden, sample, align_matrix)
+    gb, sb = _boundary(g), _boundary(s)
+    if not gb.any() or not sb.any():
+        return 0.0
+    dist_to_sample = cv2.distanceTransform(cv2.bitwise_not(sb), cv2.DIST_L2, 5)
+    d = dist_to_sample[gb > 0]
+    if d.size == 0:
+        return 0.0
+    return float(np.percentile(d, percentile))
+
+
+def detect_defects_by_mask_diff(golden, sample, align_matrix: np.ndarray,
+                                 roi: RoiDefinition = None,
+                                 cfg: MaskDiffConfig = None,
+                                 alignment_residual_px: float = 0.0) -> MaskDiffResult:
+    """
+    把樣品遮罩對齊到標準品座標系，然後兩張實心遮罩直接相減。
+
+        missing = 標準品 AND NOT 樣品    -> 材料缺損 (缺角、裂痕、孔洞)
+        extra   = 樣品 AND NOT 標準品    -> 多出來的料 (通常是分割/對齊誤差或毛邊)
+
+    直接相減的問題是: 對齊誤差會在整圈邊界留下一層 1~3px 的薄邊，全部都會變成
+    假缺陷。解法不是把差異侵蝕掉 (那會低估真缺陷)，而是用侵蝕結果當「種子」:
+
+        core = 標準品 AND NOT dilate(樣品, tol)
+
+    也就是「離樣品任何材料都超過 tol 遠」的地方才算數。沿邊界的薄邊寬度 < tol，
+    在 core 裡會整條消失；真裂痕就算只有 6px 寬，tol=2 時核心還留 2px，
+    仍然會被保留，而且回報的是它未被侵蝕的完整形狀。
+
+    重點: 這裡用的是分割出來的 mask 而不是重新填滿的輪廓多邊形 ——
+    mask 保留了物體內部的洞，所以「沒有貫穿到外緣的內部裂痕」也看得到。
+    輪廓 (RETR_EXTERNAL) 會把內部的洞填掉，那才是原本檢測不出裂痕的主因之一。
+    """
+    cfg = cfg or DEFAULT_CONFIG.mask_diff
+
+    # 留邊，避免樣品轉過來之後超出標準品畫布被裁掉
+    pad = 64
+    g, s = _aligned_mask_pair(golden, sample, align_matrix, pad, cfg.open_kernel_px)
+
+    # 容差跟著「不受缺陷汙染的」對位誤差走 (見 robust_boundary_residual)。
+    # 呼叫端沒給就自己算，避免被 ICP 殘差灌水。
+    res = float(alignment_residual_px)
+    if res <= 0.0:
+        res = robust_boundary_residual(golden, sample, align_matrix)
+    tol = float(np.clip(max(cfg.tolerance_px, cfg.residual_k * res),
+                        cfg.tolerance_px, cfg.max_tolerance_px))
+    r = max(1, int(round(tol)))
+    ker_tol = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+
+    g_dil = cv2.dilate(g, ker_tol)
+    s_dil = cv2.dilate(s, ker_tol)
+
+    missing_full = cv2.bitwise_and(g, cv2.bitwise_not(s))
+    missing_core = cv2.bitwise_and(g, cv2.bitwise_not(s_dil))
+    extra_full = cv2.bitwise_and(s, cv2.bitwise_not(g))
+    extra_core = cv2.bitwise_and(s, cv2.bitwise_not(g_dil))
+
+    missing, missing_kept = _keep_components_with_seed(
+        missing_full, missing_core > 0, cfg.min_blob_area_px2)
+    if cfg.report_extra:
+        extra, extra_kept = _keep_components_with_seed(
+            extra_full, extra_core > 0, cfg.min_blob_area_px2)
+    else:
+        extra, extra_kept = np.zeros_like(extra_full), []
+
+    # 標準品外緣 (用來分辨「缺角」與「內部裂痕/孔洞」)
+    edge = _boundary(g)
+    et = max(1, int(round(cfg.edge_touch_px)))
+    edge_band = cv2.dilate(edge, cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * et + 1, 2 * et + 1))) > 0
+
+    # ROI 矩形 (標準品原始座標系) -> 補邊座標系
+    roi_box = None
+    if roi is not None and getattr(roi, "rect", None):
+        rx, ry, rw, rh = roi.rect
+        roi_box = (rx + pad, ry + pad, rw, rh)
+
+    def _blob_in_roi(cx, cy, x, y, w, h):
+        if roi_box is None:
+            return True
+        bx, by, bw, bh = roi_box
+        # 矩形相交即算落在 ROI 內 (缺陷只要碰到框選區域就要算)
+        return not (x > bx + bw or x + w < bx or y > by + bh or y + h < by)
+
+    def _build(kept, kind, mask_img):
+        blobs = []
+        for (_lab, st, cen, comp) in kept:
+            x, y, w, h, area = (int(st[cv2.CC_STAT_LEFT]), int(st[cv2.CC_STAT_TOP]),
+                                int(st[cv2.CC_STAT_WIDTH]), int(st[cv2.CC_STAT_HEIGHT]),
+                                float(st[cv2.CC_STAT_AREA]))
+            sub = (comp[y:y + h, x:x + w] * 255).astype(np.uint8)
+            # 內切圓半徑 -> 最粗處的寬度 (裂痕會很小，缺角會很大)
+            dt = cv2.distanceTransform(cv2.copyMakeBorder(sub, 1, 1, 1, 1,
+                                                           cv2.BORDER_CONSTANT, value=0),
+                                        cv2.DIST_L2, 5)
+            thickness = float(dt.max() * 2.0)
+
+            touches = bool(edge_band[comp].any()) if kind == "missing" else True
+            cnts, _ = cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            if cnts:
+                c = max(cnts, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
+                c += [x, y]
+                contour_golden = c - [pad, pad]     # 回到標準品原始座標系
+            else:
+                contour_golden = np.zeros((0, 2), np.float64)
+
+            blobs.append(DiffBlob(
+                kind=kind,
+                category=("chip" if touches else "crack_or_hole") if kind == "missing" else "extra",
+                area_px2=area, bbox=(x, y, w, h),
+                centroid=(float(cen[0]), float(cen[1])),
+                max_thickness_px=thickness,
+                length_px=float(max(w, h)),
+                in_roi=_blob_in_roi(cen[0], cen[1], x, y, w, h),
+                contour=contour_golden,
+            ))
+        return blobs
+
+    blobs = _build(missing_kept, "missing", missing) + _build(extra_kept, "extra", extra)
+    blobs.sort(key=lambda b: (b.kind != "missing", -b.area_px2))
+
+    golden_area = float(np.count_nonzero(g))
+
+    # 對位誤差大到一定程度，相減出來的東西就只是「沒對上」而不是缺陷
+    trust_limit = max(cfg.max_trusted_residual_px,
+                      cfg.max_trusted_residual_frac * float(np.sqrt(max(golden_area, 1.0))))
+
+    return MaskDiffResult(
+        golden_mask=g, sample_mask_aligned=s,
+        missing_mask=missing, extra_mask=extra,
+        blobs=blobs, tolerance_px=tol, pad=pad, golden_area_px2=golden_area,
+        residual_px=res, trusted=bool(res <= trust_limit), trust_limit_px=trust_limit,
+    )
+
+
+def save_diff_debug_image(diff: MaskDiffResult, out_path: str) -> str:
+    """
+    把「相減過程」畫成一張圖存檔，方便直接確認是不是真的對上了:
+      白 = 兩者都有材料 / 紅 = 缺料 / 藍 = 多料 / 灰 = 容差內忽略掉的薄邊
+    """
+    g, s = diff.golden_mask > 0, diff.sample_mask_aligned > 0
+    vis = np.zeros((*g.shape, 3), np.uint8)
+    vis[g & s] = (200, 200, 200)
+    vis[(g ^ s)] = (90, 90, 90)                       # 差異但被容差吃掉的部分
+    vis[diff.missing_mask > 0] = (0, 0, 255)
+    vis[diff.extra_mask > 0] = (255, 120, 0)
+
+    _draw_label(vis, f"missing(red) {diff.missing_area_px2:.0f}px^2  "
+                     f"extra(blue) {diff.extra_area_px2:.0f}px^2  "
+                     f"tol={diff.tolerance_px:.1f}px",
+                (12, 34), 0.6, (255, 255, 255), 2)
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    cv2.imwrite(out_path, vis)
+    return out_path
+
+
+# =============================================================================
 # 7. 模組 5: 損耗百分比計算與視覺化
 # =============================================================================
 
@@ -1147,7 +1512,8 @@ def _draw_label(img, text, org, scale, color, thick):
 
 def visualize_result(golden, sample, align_matrix: np.ndarray,
                       defect: DefectResult, loss: LossResult,
-                      out_path: str = "output/result.png", title_prefix: str = ""):
+                      out_path: str = "output/result.png", title_prefix: str = "",
+                      diff: "MaskDiffResult" = None):
     """
     直接在「待測樣品的原始照片」上把缺陷圈出來。
 
@@ -1176,8 +1542,43 @@ def visualize_result(golden, sample, align_matrix: np.ndarray,
     # 樣品實際輪廓
     cv2.polylines(vis, [sample.contour_raw], True, (60, 60, 255), t_thin, cv2.LINE_AA)
 
-    # --- 把每個缺陷圈起來 ---
+    # --- 遮罩相減的結果: 直接把缺料區塊塗在照片上 ---
+    # 這是最直觀的呈現 —— 紅色塗到哪裡，就是那裡的材料不見了。
     crops = []
+    if diff is not None:
+        T = np.array([[1.0, 0.0, diff.pad], [0.0, 1.0, diff.pad]])
+        back = invert_affine(compose_affine(T, align_matrix))   # 補邊標準品 -> 樣品
+        miss_s = cv2.warpAffine(diff.missing_mask, to_2x3(back), (W, H),
+                                 flags=cv2.INTER_NEAREST) > 0
+        extra_s = cv2.warpAffine(diff.extra_mask, to_2x3(back), (W, H),
+                                  flags=cv2.INTER_NEAREST) > 0
+        overlay = vis.copy()
+        overlay[miss_s] = (0, 0, 255)
+        overlay[extra_s] = (255, 140, 0)
+        cv2.addWeighted(overlay, 0.45, vis, 0.55, 0, vis)
+
+        for j, b in enumerate(diff.blobs, 1):
+            if b.kind != "missing" or len(b.contour) < 3:
+                continue
+            cs = transform_points(b.contour, inv).astype(np.int32)
+            cv2.polylines(vis, [cs.reshape(-1, 1, 2)], True, (0, 255, 255),
+                          max(2, int(2 * s)), cv2.LINE_AA)
+            cx, cy = cs.mean(axis=0).astype(int)
+            tag = "CRACK" if b.category == "crack_or_hole" else "CHIP"
+            _draw_label(vis, f"D{j} {tag} {b.area_px2:.0f}px2 w{b.max_thickness_px:.0f}",
+                        (int(cx), int(cy)), 0.75 * s, (0, 255, 255), max(2, int(2 * s)))
+
+            # 放大圖
+            x0, y0 = cs[:, 0].min(), cs[:, 1].min()
+            x1, y1 = cs[:, 0].max(), cs[:, 1].max()
+            pad = int(max(40 * s, 0.6 * max(x1 - x0, y1 - y0)))
+            x0, y0 = max(0, x0 - pad), max(0, y0 - pad)
+            x1, y1 = min(W, x1 + pad), min(H, y1 + pad)
+            if x1 - x0 > 10 and y1 - y0 > 10:
+                crop = vis[y0:y1, x0:x1].copy()
+                crops.append((f"D{j}", f"{tag} {b.area_px2:.0f}px2", crop))
+
+    # --- 把每個沿輪廓量到的缺陷圈起來 ---
     for i, seg in enumerate(defect.defect_segments, 1):
         pts_g = defect.golden_roi_pts[seg.local_start:seg.local_end + 1]
         pts_s = transform_points(pts_g, inv)
@@ -1189,29 +1590,50 @@ def visualize_result(golden, sample, align_matrix: np.ndarray,
         _draw_label(vis, f"#{i}  {seg.max_deviation_px:.0f}px",
                     (cx + r + int(8 * s), cy), 0.9 * s, (0, 0, 255), max(2, int(2 * s)))
 
-        # 取缺陷附近的原圖小塊，等一下放右邊當放大圖
+        # 取缺陷附近的小塊，等一下放右邊當放大圖
         pad = int(r * 1.8)
         x0, y0 = max(0, cx - pad), max(0, cy - pad)
         x1, y1 = min(W, cx + pad), min(H, cy + pad)
         if x1 - x0 > 10 and y1 - y0 > 10:
-            crops.append((i, seg, sample.image[y0:y1, x0:x1].copy(),
-                          (cx - x0, cy - y0), r))
+            crops.append((f"#{i}", f"depth {seg.max_deviation_px:.0f}px",
+                          vis[y0:y1, x0:x1].copy()))
 
     # --- 左上角數值 ---
-    verdict = "NG" if defect.defect_segments else "OK"
-    vcol = (0, 0, 255) if defect.defect_segments else (0, 200, 0)
+    n_diff = len(diff.missing_blobs) if diff is not None else 0
+    ng = bool(defect.defect_segments) or n_diff > 0
+    untrusted = diff is not None and not diff.trusted
+    verdict = "UNRELIABLE" if untrusted else ("NG" if ng else "OK")
+    vcol = (0, 165, 255) if untrusted else ((0, 0, 255) if ng else (0, 200, 0))
+    headline = (diff.area_loss_percent if diff is not None else loss.loss_percent)
     y = int(60 * s)
-    _draw_label(vis, f"{title_prefix}{verdict}   Loss = {loss.loss_percent:.2f}%",
+    _draw_label(vis, f"{title_prefix}{verdict}   Loss = {headline:.2f}%",
                 (int(20 * s), y), 1.5 * s, vcol, max(3, int(3 * s)))
-    for line in (
-        f"max depth   : {loss.max_defect_depth_px:.1f} px",
-        f"defects     : {loss.n_defect_segments}",
-        f"threshold   : {loss.threshold_px:.1f} px  (noise {loss.noise_sigma_px:.1f} px)",
-        f"defect area : {loss.total_defect_area_px2:.0f} px^2",
-        f"method      : {loss.method}",
-    ):
+
+    lines = []
+    if diff is not None:
+        n_crack = sum(1 for b in diff.missing_blobs if b.category == "crack_or_hole")
+        lines += [
+            f"[mask diff] missing : {diff.missing_area_px2:.0f} px^2 "
+            f"({diff.area_loss_percent:.2f}%)",
+            f"[mask diff] regions : {n_diff}  (chip {n_diff - n_crack} / crack {n_crack})",
+            f"[mask diff] max width: {diff.max_thickness_px:.1f} px   "
+            f"tol {diff.tolerance_px:.1f} px",
+            f"[mask diff] extra   : {diff.extra_area_px2:.0f} px^2",
+        ]
+    lines += [
+        f"[contour] loss      : {loss.loss_percent:.2f}%  ({loss.method})",
+        f"[contour] max depth : {loss.max_defect_depth_px:.1f} px",
+        f"[contour] segments  : {loss.n_defect_segments}   "
+        f"thr {loss.threshold_px:.1f} px (noise {loss.noise_sigma_px:.1f})",
+    ]
+    if untrusted:
+        # 這行必須用 ASCII: OpenCV 內建字型畫不出中文，會變成一排問號
+        lines.insert(0, f"!! SHAPES NOT ALIGNED ({diff.residual_px:.1f} > "
+                        f"{diff.trust_limit_px:.1f} px) - NUMBERS BELOW ARE NOT RELIABLE !!")
+    for i_l, line in enumerate(lines):
         y += int(46 * s)
-        _draw_label(vis, line, (int(20 * s), y), 0.9 * s, (255, 255, 255), max(2, int(2 * s)))
+        col = (0, 165, 255) if (untrusted and i_l == 0) else (255, 255, 255)
+        _draw_label(vis, line, (int(20 * s), y), 0.9 * s, col, max(2, int(2 * s)))
 
     # --- 右側放大圖 ---
     if crops:
@@ -1220,18 +1642,16 @@ def visualize_result(golden, sample, align_matrix: np.ndarray,
         panel = np.full((H, panel_w, 3), 35, np.uint8)
         n_show = min(len(crops), max(1, H // cell))
         for k in range(n_show):
-            i, seg, crop, (lx, ly), r = crops[k]
+            tag, sub, crop = crops[k]
             ch, cw = crop.shape[:2]
             sc = cell / max(ch, cw)
-            small = cv2.resize(crop, (int(cw * sc), int(ch * sc)))
-            cv2.circle(small, (int(lx * sc), int(ly * sc)), int(r * sc),
-                       (0, 0, 255), max(2, int(2 * s)), cv2.LINE_AA)
+            small = cv2.resize(crop, (max(1, int(cw * sc)), max(1, int(ch * sc))))
             yy = k * cell
             hh = min(small.shape[0], H - yy)
             if hh <= 0:
                 break
             panel[yy:yy + hh, :small.shape[1]] = small[:hh]
-            _draw_label(panel, f"#{i} depth {seg.max_deviation_px:.0f}px",
+            _draw_label(panel, f"{tag} {sub}",
                         (10, yy + int(34 * s)), 0.8 * s, (0, 200, 255), max(2, int(2 * s)))
         vis = np.hstack([vis, panel])
 
@@ -1389,7 +1809,7 @@ def auto_find_matching_object(seg, golden_result, cfg: AutoMatchConfig = None,
 
 def segment_images(golden_path: str, sample_path: str, segmenter: str = "sam2",
                     golden_click=None, sample_click=None, cfg: Config = None,
-                    golden_result=None, sample_result=None):
+                    golden_result=None, sample_result=None, use_cache: bool = True):
     """
     取得標準品與樣品的輪廓。
 
@@ -1410,17 +1830,61 @@ def segment_images(golden_path: str, sample_path: str, segmenter: str = "sam2",
     """
     cfg = cfg or DEFAULT_CONFIG
 
+    import segment_cache
+
+    gkey = segment_cache.make_key(
+        golden_path, segmenter,
+        extra=f"click={tuple(np.round(golden_click, 1)) if golden_click is not None else None}")
+
+    def _cache_get(path, key, label):
+        """快取命中就直接用，省掉整趟分割 (標準品尤其划算，它根本不會變)。"""
+        if not use_cache:
+            return None
+        hit = segment_cache.load(key, path)
+        if hit is not None:
+            print(f"[Cache] {label} {os.path.basename(path)}: 沿用快取的邊框 "
+                  f"(輪廓點數={len(hit.contour)}, key={key[:8]})，未重新分割")
+        return hit
+
+    def _cache_put(path, key, result, label):
+        if use_cache and result is not None and not getattr(result, "from_cache", False):
+            if segment_cache.save(key, result, path, segmenter, note=label):
+                print(f"[Cache] {label} {os.path.basename(path)}: 邊框已存入快取 "
+                      f"(key={key[:8]})")
+
+    # 呼叫端 (GUI) 直接給了結果 -> 不重算，但仍寫入快取讓下次/CLI 可以直接用
+    if golden_result is not None:
+        _cache_put(golden_path, gkey, golden_result, "golden")
+
+    skey_extra = f"click={tuple(np.round(sample_click, 1)) if sample_click is not None else None}|g={gkey}"
+    skey = segment_cache.make_key(sample_path, segmenter, extra=skey_extra)
+    if sample_result is not None:
+        _cache_put(sample_path, skey, sample_result, "sample")
+
+    if golden_result is not None and sample_result is not None:
+        return golden_result, sample_result
+
+    if golden_result is None:
+        golden_result = _cache_get(golden_path, gkey, "golden")
+    if sample_result is None:
+        sample_result = _cache_get(sample_path, skey, "sample")
     if golden_result is not None and sample_result is not None:
         return golden_result, sample_result
 
     if segmenter == "threshold":
-        return (golden_result or extract_contour(golden_path, cfg.preprocess),
-                sample_result or extract_contour(sample_path, cfg.preprocess))
+        g = golden_result or extract_contour(golden_path, cfg.preprocess)
+        sm = sample_result or extract_contour(sample_path, cfg.preprocess)
+        _cache_put(golden_path, gkey, g, "golden")
+        _cache_put(sample_path, skey, sm, "sample")
+        return g, sm
 
     if segmenter == "color":
         from color_segment import segment_ceramic
-        return (golden_result or segment_ceramic(golden_path, scale=1.0),
-                sample_result or segment_ceramic(sample_path, scale=1.0))
+        g = golden_result or segment_ceramic(golden_path, scale=1.0)
+        sm = sample_result or segment_ceramic(sample_path, scale=1.0)
+        _cache_put(golden_path, gkey, g, "golden")
+        _cache_put(sample_path, skey, sm, "sample")
+        return g, sm
 
     if segmenter not in ("sam2", "sam2_ultralytics"):
         raise ValueError(f"未知的 segmenter: {segmenter} (可用: sam2 / sam2_ultralytics / color / threshold)")
@@ -1476,6 +1940,8 @@ def segment_images(golden_path: str, sample_path: str, segmenter: str = "sam2",
                   f"(從 {n_cand} 個候選中選出, 對齊殘差 {residual:.2f}px) -> "
                   f"輪廓點數={len(sample.contour)}")
 
+    _cache_put(golden_path, gkey, golden, "golden")
+    _cache_put(sample_path, skey, sample, "sample")
     return golden, sample
 
 
@@ -1483,7 +1949,7 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
                   roi_rect=None, method: str = "auto", out_path: str = "output/result.png",
                   cfg: Config = None, title_prefix: str = "",
                   segmenter: str = "sam2", golden_click=None, sample_click=None,
-                  golden_result=None, sample_result=None):
+                  golden_result=None, sample_result=None, use_cache: bool = True):
     """
     一次跑完分割 -> ROI -> 對齊 -> 缺陷偵測 -> 損耗% -> 視覺化。
 
@@ -1496,6 +1962,7 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
         golden_path, sample_path, segmenter=segmenter,
         golden_click=golden_click, sample_click=sample_click, cfg=cfg,
         golden_result=golden_result, sample_result=sample_result,
+        use_cache=use_cache,
     )
 
     if roi_path and os.path.exists(roi_path):
@@ -1536,22 +2003,58 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
 
     sample_contour_aligned = transform_points(sample.contour, align_matrix)
 
+    # --- 對位誤差改用不受缺陷汙染的分位數估計 ---
+    # ICP/ORB 回報的殘差會被缺陷本身拉高 (樣品輪廓鑽進裂痕的那段沒有對應點)，
+    # 拿它當偵測門檻會導致「缺陷越大越測不到」。詳見 robust_boundary_residual。
+    robust_res = robust_boundary_residual(golden, sample, align_matrix)
+    print(f"[Alignment] 對位誤差 (p90, 不受缺陷影響): {robust_res:.3f}px "
+          f"(輪廓平均殘差 {align_residual:.3f}px)")
+
     # --- 缺陷偵測 (幾何比對) + 損耗% (比對結果彙整) ---
     defect = detect_defects(golden.contour, sample_contour_aligned, roi, cfg.defect,
-                             alignment_residual_px=align_residual)
+                             alignment_residual_px=robust_res)
     loss = compute_loss_percent(defect, cfg.evaluation)
     print(f"[Defect] 雜訊sigma={defect.noise_sigma_px:.2f}px -> 判定門檻={defect.threshold_px:.2f}px, "
           f"找到 {len(defect.defect_segments)} 個缺陷區段")
 
+    # --- 遮罩相減 (兩個對齊好的形狀直接相減，抓內部裂痕與 ROI 外的缺陷) ---
+    diff = None
+    diff_path = None
+    if cfg.mask_diff.enabled:
+        diff = detect_defects_by_mask_diff(
+            golden, sample, align_matrix, roi=roi, cfg=cfg.mask_diff,
+            alignment_residual_px=robust_res)
+        n_crack = sum(1 for b in diff.missing_blobs if b.category == "crack_or_hole")
+        print(f"[MaskDiff] 容差={diff.tolerance_px:.2f}px -> 缺料 {diff.missing_area_px2:.0f}px^2 "
+              f"({diff.area_loss_percent:.2f}%), {len(diff.missing_blobs)} 個區塊 "
+              f"(缺角 {len(diff.missing_blobs) - n_crack} / 裂痕或孔洞 {n_crack}), "
+              f"多料 {diff.extra_area_px2:.0f}px^2")
+        for j, b in enumerate(diff.missing_blobs, 1):
+            print(f"  - D{j}: {b.category}, 面積={b.area_px2:.0f}px^2, "
+                  f"最粗={b.max_thickness_px:.1f}px, 長={b.length_px:.0f}px, "
+                  f"{'在ROI內' if b.in_roi else 'ROI外'}")
+        if not diff.trusted:
+            print(f"[MaskDiff] *** 警告: 對位誤差 {diff.residual_px:.1f}px 超過可信上限 "
+                  f"{diff.trust_limit_px:.1f}px ***\n"
+                  f"           兩個形狀沒有真的對上，上面的缺陷與損耗% 不可信 —— "
+                  f"整圈邊界的錯位會被當成缺陷。\n"
+                  f"           請確認: (1) 兩張圖分割到的是同一個物體且沒有被治具遮住不同部分, "
+                  f"(2) 拍攝角度/距離不要差太多。")
+
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     visualize_result(golden, sample, align_matrix, defect, loss,
-                      out_path=out_path, title_prefix=title_prefix)
+                      out_path=out_path, title_prefix=title_prefix, diff=diff)
+    if diff is not None:
+        diff_path = os.path.splitext(out_path)[0] + "_diff.png"
+        save_diff_debug_image(diff, diff_path)
 
     summary = {
         "golden_path": golden_path,
         "sample_path": sample_path,
         "alignment_method": best_align.method,
         "alignment_residual_px": align_residual,
+        # 不受缺陷汙染的對位誤差，判斷「兩張圖有沒有真的對上」要看這個
+        "robust_residual_px": robust_res,
         "loss_percent": loss.loss_percent,
         "loss_method": loss.method,
         "max_defect_depth_px": loss.max_defect_depth_px,
@@ -1565,6 +2068,35 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
         "golden_area_px2": defect.golden_area_px2,
         "visualization": out_path,
     }
+
+    if diff is not None:
+        n_crack = sum(1 for b in diff.missing_blobs if b.category == "crack_or_hole")
+        summary.update({
+            # 遮罩相減 = 直接量到的「少了多少材料」，是現在的主要判定依據
+            "diff_area_loss_percent": diff.area_loss_percent,
+            "diff_missing_area_px2": diff.missing_area_px2,
+            "diff_extra_area_px2": diff.extra_area_px2,
+            "diff_n_regions": len(diff.missing_blobs),
+            "diff_n_cracks": n_crack,
+            "diff_n_chips": len(diff.missing_blobs) - n_crack,
+            "diff_max_width_px": diff.max_thickness_px,
+            "diff_tolerance_px": diff.tolerance_px,
+            "diff_regions": [
+                {"id": f"D{j}", "category": b.category, "area_px2": b.area_px2,
+                 "max_width_px": b.max_thickness_px, "length_px": b.length_px,
+                 "in_roi": b.in_roi, "bbox": list(b.bbox)}
+                for j, b in enumerate(diff.missing_blobs, 1)
+            ],
+            "diff_visualization": diff_path,
+            "diff_trusted": diff.trusted,
+            "diff_trust_limit_px": diff.trust_limit_px,
+        })
+    if diff is not None and not diff.trusted:
+        # 沒對上就不要硬給判定，那只會讓人相信一個錯的數字
+        summary["verdict"] = "UNRELIABLE"
+    else:
+        summary["verdict"] = "NG" if (defect.defect_segments or
+                                       (diff is not None and diff.missing_blobs)) else "OK"
     return summary
 
 
@@ -1592,12 +2124,39 @@ def main():
     parser.add_argument("--method", choices=["auto", "orb", "icp"], default="auto",
                          help="對齊方法: auto (比較兩者)/orb/icp")
     parser.add_argument("--out", default="output/result.png", help="視覺化結果輸出路徑")
+    parser.add_argument("--no-cache", action="store_true",
+                         help="不使用分割快取，強制重新分割 (換了分割參數時用)")
+    parser.add_argument("--clear-cache", action="store_true",
+                         help="清空分割快取後結束")
+    parser.add_argument("--cache-info", action="store_true",
+                         help="列出目前快取的邊框資訊後結束")
+    parser.add_argument("--no-mask-diff", action="store_true",
+                         help="關閉遮罩相減偵測 (只用沿輪廓的法向量掃描)")
     args = parser.parse_args()
+
+    import segment_cache
+    if args.clear_cache:
+        print(f"[Cache] 已刪除 {segment_cache.clear()} 個快取檔 ({segment_cache.CACHE_DIR})")
+        return
+    if args.cache_info:
+        rows = segment_cache.entries()
+        print(f"[Cache] {segment_cache.CACHE_DIR}: {len(rows)} 筆")
+        for r in rows:
+            print(f"  {r['key'][:8]}  {r.get('segmenter','?'):16s} "
+                  f"pts={r.get('n_contour_points',0):6d} "
+                  f"area={r.get('mask_area_px2',0):9d}  {r.get('saved_at','')}  "
+                  f"{r.get('image_path','')}")
+        return
+
+    cfg = Config()
+    if args.no_mask_diff:
+        cfg.mask_diff.enabled = False
 
     summary = run_pipeline(
         args.golden, args.sample, roi_path=args.roi, roi_rect=args.roi_rect,
         method=args.method, out_path=args.out, segmenter=args.segmenter,
         golden_click=args.golden_click, sample_click=args.sample_click,
+        cfg=cfg, use_cache=not args.no_cache,
     )
 
     print("\n=== 結果摘要 ===")

@@ -35,9 +35,12 @@ CHECKPOINT_URL = "https://github.com/ultralytics/assets/releases/download/v8.3.0
 class Sam2UltralyticsSegmenter:
     """點擊式 SAM2 分割。模型只載入一次，可重複對多張影像使用。"""
 
-    def __init__(self, checkpoint: str = None):
+    def __init__(self, checkpoint: str = None, cfg = None):
         self.checkpoint = checkpoint or os.environ.get("SAM2_CHECKPOINT", DEFAULT_CHECKPOINT)
+        self.cfg = cfg
         self._model = None
+        self._image_bgr = None
+        self._image_set = False
 
     def load_model(self):
         if self._model is None:
@@ -50,8 +53,21 @@ class Sam2UltralyticsSegmenter:
             self._model = SAM(self.checkpoint)
         return self._model
 
+    @property
+    def is_loaded(self) -> bool:
+        return self._model is not None
+
+    @property
+    def device(self) -> str:
+        model = self.load_model()
+        return str(model.device) if hasattr(model, "device") else "cpu"
+
+    def set_image(self, image_bgr: np.ndarray):
+        self._image_bgr = image_bgr
+        self._image_set = True
+
     def segment(self, image_bgr: np.ndarray, points: Sequence[Sequence[float]],
-                labels: Sequence[int], work_scale: float = 1.0) -> PreprocessResult:
+                labels: Sequence[int], work_scale: float = 1.0) -> SegmentResult:
         """
         points/labels: SAM2 提示點與標籤 (1=前景, 0=背景/排除)，座標在原圖尺度上。
 
@@ -68,23 +84,53 @@ class Sam2UltralyticsSegmenter:
         if result.masks is None or len(result.masks.data) == 0:
             raise RuntimeError("SAM2 沒有回傳任何遮罩，請換一個點擊位置")
 
-        mask = (result.masks.data[0].cpu().numpy() * 255).astype(np.uint8)
-        return self._to_result(image_bgr, mask, work_scale)
+        masks = result.masks.data.cpu().numpy()  # shape (N, H, W)
+        if result.boxes is not None and result.boxes.conf is not None:
+            scores = result.boxes.conf.cpu().numpy()
+        else:
+            scores = [1.0] * len(masks)
 
-    def segment_from_click(self, image_path: str, x: float, y: float,
-                           exclude_points: Optional[Sequence[Sequence[float]]] = None,
-                           work_scale: float = 1.0) -> PreprocessResult:
-        image = load_image_bgr(image_path)
-        pts = [[x, y]]
-        labels = [1]
-        for p in (exclude_points or []):
-            pts.append(list(p))
-            labels.append(0)
-        return self.segment(image, pts, labels, work_scale=work_scale)
+        candidates = []
+        for m, s in zip(masks, scores):
+            binary = (m * 255).astype(np.uint8)
+            candidates.append((binary, float(s)))
+
+        best_mask, best_score = candidates[0]
+        return self._to_result(image_bgr, best_mask, best_score, work_scale,
+                               all_masks=[(c[0], c[1]) for c in candidates])
+
+    def segment_from_click(self, x, y=None, negative_points=None,
+                           exclude_points=None, work_scale: float = 1.0) -> SegmentResult:
+        if isinstance(x, str):
+            image_path = x
+            real_x = y
+            real_y = negative_points
+            image = load_image_bgr(image_path)
+            self.set_image(image)
+            pts = [[real_x, real_y]]
+            labels = [1]
+            for p in (exclude_points or []):
+                pts.append(list(p))
+                labels.append(0)
+            return self.segment(image, pts, labels, work_scale=work_scale)
+        else:
+            if not self._image_set:
+                raise RuntimeError("請先呼叫 set_image() 設定影像。")
+            pts = [[x, y]]
+            labels = [1]
+            for p in (negative_points or []):
+                pts.append(list(p))
+                labels.append(0)
+            return self.segment(self._image_bgr, pts, labels, work_scale=work_scale)
+
+    def result_from_mask(self, mask: np.ndarray, score: float = 0.0) -> SegmentResult:
+        if not self._image_set:
+            raise RuntimeError("請先設定影像。")
+        return self._to_result(self._image_bgr, mask, score, work_scale=1.0)
 
     @staticmethod
     def _to_result(image_bgr: np.ndarray, mask: np.ndarray,
-                   work_scale: float) -> PreprocessResult:
+                   score: float, work_scale: float, all_masks: list = None) -> SegmentResult:
         image = image_bgr
         if work_scale != 1.0:
             image = cv2.resize(image, None, fx=work_scale, fy=work_scale,
@@ -103,7 +149,9 @@ class Sam2UltralyticsSegmenter:
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         contour = max(contours, key=cv2.contourArea)
 
-        return PreprocessResult(
+        from sam2_segment import SegmentResult
+        return SegmentResult(
             image=image, gray=cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), mask=mask,
             contour=contour.reshape(-1, 2).astype(np.float64), contour_raw=contour,
+            score=score, all_masks=all_masks or [],
         )

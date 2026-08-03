@@ -81,6 +81,7 @@ class BladeInspectorGUI(tk.Tk):
         self.roi_path_var = tk.StringVar(value="roi_defs/blade_roi.json")
         self.out_path_var = tk.StringVar(value="output/result.png")
         self.method_var = tk.StringVar(value="auto")
+        self.segmenter_var = tk.StringVar(value="sam2")
         self.roi_mode = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="步驟1: 請先選擇標準品與待測樣品影像。")
         self.steps_var = tk.StringVar()
@@ -196,6 +197,14 @@ class BladeInspectorGUI(tk.Tk):
                      width=6, state="readonly").pack(side="left", padx=4)
         ttk.Label(opt, text="  輸出:").pack(side="left")
         ttk.Entry(opt, textvariable=self.out_path_var, width=24).pack(side="left", padx=4)
+        ttk.Label(opt, text="  分割:").pack(side="left")
+        self.seg_combo = ttk.Combobox(
+            opt, textvariable=self.segmenter_var,
+            values=["sam2", "sam2_ultralytics", "color", "threshold"],
+            width=14, state="readonly"
+        )
+        self.seg_combo.pack(side="left", padx=4)
+        self.seg_combo.bind("<<ComboboxSelected>>", self._on_segmenter_changed)
 
         # --- 底部 ---
         bottom = ttk.Frame(self, padding=(10, 6, 10, 10))
@@ -252,6 +261,26 @@ class BladeInspectorGUI(tk.Tk):
         self._prepare_embedding(slot)
 
     def _prepare_embedding(self, slot: _ImageSlot):
+        seg_mode = self.segmenter_var.get()
+        if seg_mode in ("color", "threshold"):
+            self.status_var.set(f"正在以 {seg_mode} 分割{slot.label}影像...")
+            self.update_idletasks()
+            try:
+                if seg_mode == "color":
+                    from color_segment import segment_ceramic
+                    slot.result = segment_ceramic(slot.path, scale=1.0)
+                else: # threshold
+                    from main import extract_contour
+                    slot.result = extract_contour(slot.path)
+                self.status_var.set(f"{slot.label}分割完成 ({seg_mode})。")
+                self._render()
+                self._update_seg_info()
+                self._refresh_steps()
+            except Exception as e:
+                self.status_var.set(f"{slot.label}分割失敗: {e}")
+                messagebox.showerror("分割失敗", str(e))
+            return
+
         if self._busy:
             messagebox.showinfo("請稍候", "另一張影像正在計算中，請稍候再試。")
             return
@@ -330,10 +359,12 @@ class BladeInspectorGUI(tk.Tk):
             self.seg_info.config(text=f"{slot.label}: 尚未分割")
             return
         area = cv2.contourArea(slot.result.contour_raw)
-        n_cand = len(slot.result.all_masks) or 1
+        all_masks = getattr(slot.result, "all_masks", [])
+        score = getattr(slot.result, "score", 0.0)
+        n_cand = len(all_masks) or 1
         self.seg_info.config(
             text=(f"{slot.label}: 輪廓點數={len(slot.result.contour)}  面積={area:.0f}px²  "
-                  f"score={slot.result.score:.4f}  "
+                  f"score={score:.4f}  "
                   f"候選={slot.candidate_index + 1}/{n_cand}  "
                   f"負向點={len(slot.negative_points)}")
         )
@@ -353,6 +384,8 @@ class BladeInspectorGUI(tk.Tk):
             return
         if self.roi_mode.get() and slot is self.golden:
             self._drag_start = (event.x, event.y)
+            return
+        if self.segmenter_var.get() in ("color", "threshold"):
             return
         if not self._ready(slot):
             return
@@ -392,6 +425,8 @@ class BladeInspectorGUI(tk.Tk):
         """右鍵 = 累加負向提示點，排除選取範圍中多餘的部分。"""
         slot = self.active
         if slot.image_bgr is None:
+            return
+        if self.segmenter_var.get() in ("color", "threshold"):
             return
         if slot.click is None:
             messagebox.showinfo("提示", "請先用左鍵點選要分割的刀片，再用右鍵排除多餘區域。")
@@ -448,13 +483,16 @@ class BladeInspectorGUI(tk.Tk):
     def _cycle_candidate(self):
         """在 SAM2 給出的多個候選 mask 之間切換 (選到錯物體時用)。"""
         slot = self.active
-        if slot.result is None or not slot.result.all_masks:
+        if slot.result is None:
+            return
+        all_masks = getattr(slot.result, "all_masks", [])
+        if not all_masks:
             messagebox.showinfo("提示", "目前沒有候選 mask，請先左鍵點擊分割。")
             return
         if not self._ensure_embedding(slot):
             return
 
-        cands = slot.result.all_masks
+        cands = all_masks
         slot.candidate_index = (slot.candidate_index + 1) % len(cands)
         mask, score = cands[slot.candidate_index]
         try:
@@ -472,6 +510,10 @@ class BladeInspectorGUI(tk.Tk):
     def _auto_match_sample(self):
         """只點標準品，讓程式自動在樣品影像中找出同一個物體。"""
         if self._busy or self._running:
+            return
+        seg_mode = self.segmenter_var.get()
+        if seg_mode in ("color", "threshold"):
+            messagebox.showinfo("提示", f"在 {seg_mode} 分割模式下，標準品與樣品皆為全自動分割，無需使用自動比對。")
             return
         if not self.golden.segmented:
             messagebox.showerror("錯誤", "請先完成步驟2: 在「標準品」分頁左鍵點擊刀片。")
@@ -557,6 +599,34 @@ class BladeInspectorGUI(tk.Tk):
         cv2.imwrite(mask_path, slot.result.mask)
         self.status_var.set(f"已儲存: {path} 與 {mask_path}")
 
+    def _on_segmenter_changed(self, event=None):
+        seg_mode = self.segmenter_var.get()
+        if seg_mode == "sam2":
+            from sam2_segment import Sam2Segmenter, Sam2Config
+            self.segmenter = Sam2Segmenter(Sam2Config())
+        elif seg_mode == "sam2_ultralytics":
+            from sam2_ultralytics import Sam2UltralyticsSegmenter
+            self.segmenter = Sam2UltralyticsSegmenter()
+        else:
+            self.segmenter = None
+
+        # Reset embeddings & status
+        self.golden.embedding_ready = False
+        self.sample.embedding_ready = False
+        
+        # Clear active segmentation results to avoid stale masks
+        self.golden.reset_segmentation()
+        self.sample.reset_segmentation()
+        self.roi_rect_original = None
+
+        if self.golden.image_bgr is not None:
+            self._prepare_embedding(self.golden)
+        if self.sample.image_bgr is not None:
+            self._prepare_embedding(self.sample)
+
+        self._render()
+        self._refresh_steps()
+
     # ------------------------------------------------------------------
     def _load_roi(self):
         path = self.roi_path_var.get().strip()
@@ -600,9 +670,9 @@ class BladeInspectorGUI(tk.Tk):
 
         self._running = True
         self.run_button.config(state="disabled")
+        seg_mode = self.segmenter_var.get()
         self.status_var.set(
-            "執行中 (自動比對樣品 + 對齊 + 缺陷偵測)，請稍候..." if auto_sample
-            else "執行中 (SAM2 分割 + 對齊 + 缺陷偵測)，請稍候..."
+            f"執行中 ({seg_mode} 分割 + 對齊 + 缺陷偵測)，請稍候..."
         )
         # 直接把畫面上已確認的分割結果傳進去，不要只傳座標讓 pipeline 重算 ——
         # SAM2 的 mask 無法只靠座標重現，重算會得到不同輪廓，
@@ -612,15 +682,16 @@ class BladeInspectorGUI(tk.Tk):
             self.method_var.get(), self.out_path_var.get().strip() or "output/result.png",
             self.golden.click, self.golden.result,
             None if auto_sample else self.sample.result,
+            seg_mode,
         ), daemon=True).start()
 
     def _run_worker(self, golden, sample, roi_path, roi_rect, method, out_path,
-                     gclick, gresult, sresult):
+                     gclick, gresult, sresult, segmenter):
         try:
             summary = run_pipeline(
                 golden_path=golden, sample_path=sample, roi_path=roi_path,
                 roi_rect=roi_rect, method=method, out_path=out_path,
-                segmenter="sam2", golden_click=gclick,
+                segmenter=segmenter, golden_click=gclick,
                 golden_result=gresult, sample_result=sresult,
             )
             self.after(0, self._on_run_ok, summary)

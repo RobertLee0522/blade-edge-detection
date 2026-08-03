@@ -1290,18 +1290,30 @@ def auto_find_matching_object(seg, golden_result, cfg: AutoMatchConfig = None,
     n = cfg.grid_n
     report(f"在樣品影像上灑 {n}x{n} 個提示點搜尋候選物體...")
     candidates = []
+    is_ultralytics = not hasattr(predictor, "predict")
     for i in range(1, n + 1):
         for j in range(1, n + 1):
             x, y = int(i / (n + 1) * w), int(j / (n + 1) * h)
             try:
-                masks, scores, _ = predictor.predict(
-                    point_coords=np.array([[x, y]]),
-                    point_labels=np.array([1]),
-                    multimask_output=True,
-                )
+                if is_ultralytics:
+                    results = predictor(image, points=[[[float(x), float(y)]]], labels=[[1]], verbose=False)
+                    if len(results) > 0 and results[0].masks is not None:
+                        masks_data = results[0].masks.data.cpu().numpy()
+                        if results[0].boxes is not None and results[0].boxes.conf is not None:
+                            scores_data = results[0].boxes.conf.cpu().numpy()
+                        else:
+                            scores_data = [1.0] * len(masks_data)
+                    else:
+                        continue
+                else:
+                    masks_data, scores_data, _ = predictor.predict(
+                        point_coords=np.array([[x, y]]),
+                        point_labels=np.array([1]),
+                        multimask_output=True,
+                    )
             except Exception:
                 continue
-            for m, sc in zip(masks, scores):
+            for m, sc in zip(masks_data, scores_data):
                 binary = (m.astype(np.uint8) * 255)
                 contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
                 if not contours:
@@ -1405,8 +1417,13 @@ def segment_images(golden_path: str, sample_path: str, segmenter: str = "sam2",
         return (golden_result or extract_contour(golden_path, cfg.preprocess),
                 sample_result or extract_contour(sample_path, cfg.preprocess))
 
-    if segmenter != "sam2":
-        raise ValueError(f"未知的 segmenter: {segmenter} (可用: sam2 / threshold)")
+    if segmenter == "color":
+        from color_segment import segment_ceramic
+        return (golden_result or segment_ceramic(golden_path, scale=1.0),
+                sample_result or segment_ceramic(sample_path, scale=1.0))
+
+    if segmenter not in ("sam2", "sam2_ultralytics"):
+        raise ValueError(f"未知的 segmenter: {segmenter} (可用: sam2 / sam2_ultralytics / color / threshold)")
 
     if golden_result is None and golden_click is None:
         raise ValueError(
@@ -1414,46 +1431,52 @@ def segment_images(golden_path: str, sample_path: str, segmenter: str = "sam2",
             "可以先用 gui.py 開圖點一下確認要點哪裡 (或直接用 GUI 跑完整流程)。"
         )
 
-    from sam2_segment import get_shared_segmenter, load_image_bgr
+    from sam2_segment import load_image_bgr
 
-    seg = get_shared_segmenter()
-    print(f"[SAM2] device={seg.device}, checkpoint={os.path.basename(seg.checkpoint)}")
+    if segmenter == "sam2_ultralytics":
+        from sam2_ultralytics import Sam2UltralyticsSegmenter
+        seg = Sam2UltralyticsSegmenter()
+        prefix = "SAM2 Ultralytics"
+    else:
+        from sam2_segment import get_shared_segmenter
+        seg = get_shared_segmenter()
+        prefix = "SAM2"
+
+    print(f"[{prefix}] device={seg.device}, checkpoint={os.path.basename(seg.checkpoint)}")
 
     # --- 標準品: 依使用者點擊分割 ---
     if golden_result is not None:
         golden = golden_result
-        print(f"[SAM2] {os.path.basename(golden_path)}: 沿用既有分割結果 "
+        print(f"[{prefix}] {os.path.basename(golden_path)}: 沿用既有分割結果 "
               f"(輪廓點數={len(golden.contour)})")
     else:
         seg.set_image(load_image_bgr(golden_path))
         golden = seg.segment_from_click(int(golden_click[0]), int(golden_click[1]))
-        print(f"[SAM2] {os.path.basename(golden_path)}: 點擊 "
+        print(f"[{prefix}] {os.path.basename(golden_path)}: 點擊 "
               f"({int(golden_click[0])},{int(golden_click[1])}) -> "
               f"輪廓點數={len(golden.contour)}, score={golden.score:.4f}")
 
     # --- 樣品: 已有結果 > 指定座標 > 自動比對 ---
     if sample_result is not None:
         sample = sample_result
-        print(f"[SAM2] {os.path.basename(sample_path)}: 沿用既有分割結果 "
+        print(f"[{prefix}] {os.path.basename(sample_path)}: 沿用既有分割結果 "
               f"(輪廓點數={len(sample.contour)})")
     else:
         seg.set_image(load_image_bgr(sample_path))
         if sample_click is not None:
             sample = seg.segment_from_click(int(sample_click[0]), int(sample_click[1]))
-            print(f"[SAM2] {os.path.basename(sample_path)}: 點擊 "
+            print(f"[{prefix}] {os.path.basename(sample_path)}: 點擊 "
                   f"({int(sample_click[0])},{int(sample_click[1])}) -> "
                   f"輪廓點數={len(sample.contour)}, score={sample.score:.4f}")
         else:
-            print(f"[SAM2] {os.path.basename(sample_path)}: 未指定點擊座標，自動比對中...")
+            print(f"[{prefix}] {os.path.basename(sample_path)}: 未指定點擊座標，自動比對中...")
             sample, residual, n_cand = auto_find_matching_object(
                 seg, golden, cfg.auto_match, progress=lambda m: print(f"[AutoMatch] {m}"))
-            print(f"[SAM2] {os.path.basename(sample_path)}: 自動比對成功 "
+            print(f"[{prefix}] {os.path.basename(sample_path)}: 自動比對成功 "
                   f"(從 {n_cand} 個候選中選出, 對齊殘差 {residual:.2f}px) -> "
                   f"輪廓點數={len(sample.contour)}")
 
-    results = [golden, sample]
-
-    return results[0], results[1]
+    return golden, sample
 
 
 def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
@@ -1556,8 +1579,8 @@ def main():
     parser = argparse.ArgumentParser(description="陶瓷刀刃缺角/裂痕影像比對檢測 (SAM2 分割版)")
     parser.add_argument("--golden", required=True, help="標準品影像路徑")
     parser.add_argument("--sample", required=True, help="待測樣品影像路徑")
-    parser.add_argument("--segmenter", choices=["sam2", "threshold"], default="sam2",
-                         help="分割方式: sam2 (預設，真實照片) / threshold (合成圖或乾淨單色背景)")
+    parser.add_argument("--segmenter", choices=["sam2", "sam2_ultralytics", "color", "threshold"], default="sam2",
+                         help="分割方式: sam2 (預設) / sam2_ultralytics (Ultralytics) / color (彩色) / threshold (灰階)")
     parser.add_argument("--golden-click", type=parse_point, default=None,
                          help="SAM2 分割用: 在標準品影像上點擊物體的座標 x,y")
     parser.add_argument("--sample-click", type=parse_point, default=None,

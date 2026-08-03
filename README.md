@@ -159,6 +159,64 @@ python main.py --golden test_data/S__119775292_0.jpg --sample test_data/S__11977
 > 多半是某張圖分割到錯的物體，此時損耗% 沒有意義。
 > 實測用錯的 `--sample-click` 會得到殘差 164px（無效）。
 
+## 沒有 CUDA GPU / 連不到官方權重時的 SAM2 後端 (`sam2_ultralytics.py`)
+
+`sam2_segment.py` 走 Meta 官方 `sam2` 套件 + `sam2.1_hiera_*.pt`，權重只放在
+`dl.fbaipublicfiles.com` 與 `huggingface.co`。受限網路環境 (雲端沙箱) 可能連不到這兩個
+網域。Ultralytics 把**同一份 SAM 2.1 權重**重新封裝後放在 GitHub release，那條路通得過，
+而且 **CPU 也能跑**（hiera-large 約 40 秒/張）。
+
+```bash
+pip install torch ultralytics
+mkdir -p checkpoints
+curl -L https://github.com/ultralytics/assets/releases/download/v8.3.0/sam2.1_l.pt -o checkpoints/sam2.1_l.pt
+```
+
+```python
+from sam2_ultralytics import Sam2UltralyticsSegmenter
+seg = Sam2UltralyticsSegmenter()
+result = seg.segment_from_click("photo.jpg", 1000, 1600,
+                                exclude_points=[(1480, 2620)],  # 相當於 GUI 右鍵排除
+                                work_scale=0.25)
+```
+
+> **踩過的坑**：ultralytics 把 `points` 的 shape `(N,2)` 解讀成「N 個各自獨立的物體」，
+> 負向點 (`label=0`) 會被當成另一個物體而**完全失效**。必須包成 `(1,N,2)`
+> （即 `points=[[p1, p2]], labels=[[1, 0]]`）才是「同一個物體的多個提示點」。
+
+## 不需要 GPU 的彩色分割 (`color_segment.py`)
+
+實拍照片裡「陶瓷片 / 白牆 / 金屬治具」的**亮度**非常接近，灰階閾值切不開；但陶瓷片
+是**暖色 (偏黃)**，白牆與治具都是中性偏冷色。`color_segment.segment_ceramic()` 因此改用
+LAB 的 `b*` 通道 (藍↔黃) 門檻 + 形態學 + 最大連通元件，就能在**沒有 GPU / 不載入 SAM2**
+的情況下穩定切出陶瓷片，之後的對齊、缺陷判定、損耗% 完全沿用 `main.py` 既有流程。
+
+## 實拍測試: IMG_5544 (標準品) vs IMG_5545 (瑕疵品)
+
+```bash
+python run_photo_test.py                       # SAM2 分割 + 波浪工作邊 ROI
+python run_photo_test.py --roi left            # SAM2 分割 + 左上斜邊 ROI (瑕疵所在)
+python run_photo_test.py --segmenter color     # 改用彩色門檻分割做對照
+```
+
+分割在**原圖解析度**下做（邊界最準），之後才把影像與遮罩一起縮到 1/4 交給幾何流程。
+兩張都是單點提示；標準品那張多加一個排除點，把底部圓形凸耳排掉（不然會在凸耳處
+誘發假缺陷）。
+
+| ROI / 分割 | 對齊殘差 | 缺陷區段 | 最大偏差 | 損耗% |
+|---|---|---|---|---|
+| 波浪工作邊 / SAM2 | 2.00 px | 1 | 3.63 px | 0.14 % |
+| **左上斜邊 / SAM2** | 2.00 px | **2** | **5.57 px** | **1.02 %** |
+| 波浪工作邊 / color | 3.49 px | 6 | 14.65 px | 2.76 % |
+
+**結論**：這片樣品的缺角在**左上斜邊**（外觀上還帶一道細裂紋），波浪工作邊幾乎沒有損耗。
+彩色門檻分割在波浪邊會被陰影與治具反光帶偏，多報了幾段假缺陷；換成 SAM2 之後
+殘差從 3.49px 降到 2.00px，假缺陷消失 —— 分割品質直接決定缺陷判定的可信度。
+
+輸出三張圖到 `output/`（檔名帶分割方式與 ROI）: 輪廓疊圖、直接畫在照片上的缺陷標註
+(`_photo.png`)、分割檢查圖 (`_seg.png`)。座標系是原圖縮小 1/4 後的像素，
+`loss%` 尚未做實體尺寸校正 (見 `reference_depth_px`)。
+
 ## 核心設計原則
 
 - **分割用 SAM2，比對用幾何**：SAM2 只負責「把待測物體從背景切出來」這一步，

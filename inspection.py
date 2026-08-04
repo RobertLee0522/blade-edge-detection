@@ -491,14 +491,22 @@ def _mirror_result(r):
 
 
 def align_to_golden(golden, sample, cfg=None, method: str = "auto",
-                     allow_mirror: bool = True):
+                     allow_mirror: bool = False):
     """
-    把樣品對齊到標準品，必要時自動翻面。
+    把樣品對齊到標準品，allow_mirror=True 時必要會自動翻面。
 
-    為什麼要試鏡射: 這是一片扁平的陶瓷件，翻面拍出來的外形是原本的鏡像。
+    鏡射的意義: 這是一片扁平的陶瓷件，翻面拍出來的外形是原本的鏡像。
     相似轉換 (旋轉+縮放+平移) 的行列式恆為正，數學上不可能把鏡像轉回來，
-    硬對的結果是殘差爆掉、整圈邊界都變成假缺陷 (實測 p90 36.6px vs 鏡射後 7.2px)。
-    所以正反各對一次，誰的殘差小就用誰。
+    硬對的結果是殘差爆掉、整圈邊界都變成假缺陷 (實測 p90 36.2px vs 4.4px)。
+
+    **預設關閉的原因**: 一片刀的正反兩面各自建了標準品檔，而正反面的外形
+    互為鏡像 —— 開著鏡射的話，「正面標準品」對上「反面樣品」會以完全相同的
+    品質對上 (實測兩者都是 p90 4.39px)，形狀上根本分不出來。結果就是選錯面
+    也不會有任何徵兆，但 ROI 會套到刀片錯誤的那一側，掃到的根本不是要看的
+    那段刃口。關掉之後選錯面會直接得到 36px 的巨大誤差並判 UNRELIABLE，
+    問題當場浮現。這也讓 pick_best_golden() 能靠形狀分辨正反面。
+
+    只有在「同一面但可能翻拍」的情境才該打開。
 
     回傳 (實際使用的樣品結果, 轉換矩陣, 對位誤差p90, 是否鏡射, 對齊方法, 平均殘差)。
     """
@@ -523,6 +531,46 @@ def align_to_golden(golden, sample, cfg=None, method: str = "auto",
     # 挑 p90 對位誤差最小的
     s, M, p90, method_name, res, mirrored = min(cand, key=lambda c: c[2])
     return s, M, p90, mirrored, method_name, res
+
+
+def pick_best_golden(sample, names: List[str] = None, cfg=None, method: str = "auto"):
+    """
+    拿一個樣品去比對每一組標準品檔，挑出最像的那一組。
+
+    回傳 (最佳名稱, ranking)。ranking 是 [(name, p90對位誤差, 錯誤訊息), ...]
+    由好到差排序; 全部都失敗時最佳名稱是 None。
+
+    **這件事做得到的關鍵是 align_to_golden 預設關掉鏡射。**
+    不同料號靠輪廓形狀本來就分得出來; 但同一料號的正反面互為鏡像，
+    開著鏡射的話兩面都會以相同品質對上 (實測都是 p90 4.39px)，
+    完全無從分辨。關掉之後，對到錯的那一面會得到 36px 等級的殘差，
+    正確的那一面才會是個位數 —— 差距大到可以直接當判別依據。
+
+    樣品與各組標準品的工作解析度可能不同 (每組 register 時的 scale 未必
+    一樣)，所以逐組把樣品縮到與該組相當的尺度再比，否則尺度差會讓
+    對位誤差失去可比性。
+    """
+    names = names or list_goldens()
+    ranking = []
+    for name in names:
+        try:
+            profile = load_golden(name)
+            golden = profile.result
+            g_dim = max(golden.mask.shape[:2])
+            s_dim = max(sample.mask.shape[:2])
+            s_used = sample
+            if s_dim > g_dim * 1.5:
+                s_used = downscale_result(sample, g_dim / s_dim, f"auto-pick:{name}")
+            _u, _M, p90, _mir, _meth, _res = align_to_golden(
+                golden, s_used, cfg or core.DEFAULT_CONFIG.alignment,
+                method=method, allow_mirror=False)
+            ranking.append((name, float(p90), None))
+        except Exception as e:
+            ranking.append((name, float("inf"), str(e)))
+
+    ranking.sort(key=lambda r: r[1])
+    best = ranking[0][0] if ranking and np.isfinite(ranking[0][1]) else None
+    return best, ranking
 
 
 # =============================================================================
@@ -659,7 +707,7 @@ def _run_inspection(profile: GoldenProfile, sample, sample_path: str,
 def inspect_sample(sample_path: str, golden_name: str = "default",
                     segmenter: str = None, scale: float = None,
                     click=None, method: str = "auto", cfg: core.Config = None,
-                    allow_mirror: bool = True, use_cache: bool = True) -> InspectionResult:
+                    allow_mirror: bool = False, use_cache: bool = True) -> InspectionResult:
     """載入標準品檔 -> 分割樣品 -> 對齊 -> 相減 -> 算出每個缺陷的位置與大小。"""
     t0 = time.time()
     cfg = cfg or core.DEFAULT_CONFIG
@@ -676,7 +724,7 @@ def inspect_sample(sample_path: str, golden_name: str = "default",
 def inspect_from_results(golden_result, golden_path: str, sample_result, sample_path: str,
                           golden_name: str = "session", segmenter: str = "",
                           scale: float = 1.0, method: str = "auto",
-                          cfg: core.Config = None, allow_mirror: bool = True,
+                          cfg: core.Config = None, allow_mirror: bool = False,
                           roi: Optional["core.RoiDefinition"] = None) -> InspectionResult:
     """
     用已經算好的分割結果做檢測，不必先 register、也不會重新分割。
@@ -1192,7 +1240,11 @@ def main():
     i.add_argument("--scale", type=float, default=None)
     i.add_argument("--click", type=_parse_point, default=None)
     i.add_argument("--method", default="auto", choices=["auto", "orb", "icp"])
-    i.add_argument("--no-mirror", action="store_true", help="不要嘗試鏡射 (翻面拍攝)")
+    i.add_argument("--allow-mirror", action="store_true",
+                    help="允許鏡射比對。預設關閉 —— 正反面的外形互為鏡像，"
+                         "開著會讓「選錯面」也能完美對上而看不出問題 (見 align_to_golden)")
+    i.add_argument("--auto-golden", action="store_true",
+                    help="自動從所有已建檔的標準品中挑出最像的那一組")
     i.add_argument("--no-cache", action="store_true")
     i.add_argument("--min-area", type=float, default=None,
                     help="缺陷面積下限 px^2 (調小可抓更細的裂痕)")
@@ -1298,9 +1350,24 @@ def main():
     if args.min_area is not None:
         cfg.mask_diff.min_blob_area_px2 = args.min_area
 
-    res = inspect_sample(args.image, args.golden, args.segmenter, args.scale,
+    golden_name = args.golden
+    if args.auto_golden:
+        # segmenter/scale 沒指定時 CLI 給的是 None (inspect_sample 會回退到
+        # 該組標準品自己的設定)，但這裡還不知道要用哪一組，先用全域預設。
+        probe = segment_one(args.image, args.segmenter or DEFAULT_SEGMENTER,
+                            DEFAULT_SCALE if args.scale is None else args.scale,
+                            args.click, not args.no_cache)
+        golden_name, ranking = pick_best_golden(probe, method=args.method)
+        print("[AutoGolden] 各組標準品的對位誤差 (小 = 像):")
+        for nm, p90, err in ranking:
+            print(f"  {nm:24s} {'失敗: ' + err if err else f'p90 = {p90:6.2f} px'}")
+        if golden_name is None:
+            raise SystemExit("[AutoGolden] 沒有任何一組標準品對得上，請確認是否已建檔。")
+        print(f"[AutoGolden] 採用 '{golden_name}'")
+
+    res = inspect_sample(args.image, golden_name, args.segmenter, args.scale,
                          args.click, args.method, cfg,
-                         allow_mirror=not args.no_mirror, use_cache=not args.no_cache)
+                         allow_mirror=args.allow_mirror, use_cache=not args.no_cache)
     save_results(res, args.out)
     print(build_report_text(res))
 

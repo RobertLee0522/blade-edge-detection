@@ -160,6 +160,8 @@ class BladeInspectorGUI(tk.Tk):
         self.profile_combo.bind("<<ComboboxSelected>>", lambda e: self._load_profile())
         ttk.Button(gp, text="載入", width=6,
                    command=self._load_profile).pack(side="left", padx=2)
+        ttk.Button(gp, text="⚡ 自動挑選", width=11,
+                   command=self._auto_pick_profile).pack(side="left", padx=2)
         ttk.Button(gp, text="另存為標準品...", width=15,
                    command=self._save_profile).pack(side="left", padx=2)
         ttk.Button(gp, text="刪除", width=6,
@@ -374,6 +376,51 @@ class BladeInspectorGUI(tk.Tk):
             return False
         self._apply_profile(profile, name)
         return True
+
+    def _auto_pick_profile(self):
+        """
+        拿目前的樣品去比對每一組標準品檔，自動切換到最像的那一組。
+
+        分得出正反面是因為比對時關掉了鏡射 —— 正反面外形互為鏡像，
+        開著鏡射兩面都會完美對上 (實測都是 4.39px)，關掉之後對錯面
+        會跳到 36px 等級 (詳見 inspection.align_to_golden)。
+        """
+        if self.sample.result is None:
+            messagebox.showinfo(
+                "需要先取得樣品輪廓",
+                "自動挑選要拿樣品的形狀去比對每一組標準品。\n\n"
+                "請先在「樣品」分頁點擊刀片，或按「⚡ 自動找出樣品物體」。")
+            return
+        names = inspection.list_goldens()
+        if len(names) < 2:
+            messagebox.showinfo("不需要挑選",
+                                f"目前只有 {len(names)} 組標準品檔，沒有可挑的對象。")
+            return
+
+        self.status_var.set(f"正在比對 {len(names)} 組標準品檔...")
+        self.update_idletasks()
+        try:
+            best, ranking = inspection.pick_best_golden(self.sample.result, names=names)
+        except Exception as e:
+            messagebox.showerror("錯誤", f"自動挑選失敗:\n{e}")
+            return
+        if best is None:
+            messagebox.showwarning("沒有對得上的",
+                                    "所有標準品檔都對不上這個樣品。\n"
+                                    "可能是樣品分割抓錯東西，或這個料號還沒建檔。")
+            return
+
+        detail = "  ".join(f"{n}={p:.1f}px" for n, p, e in ranking[:4] if e is None)
+        self._load_profile(best)
+        # 第一名與第二名差太少代表兩組長得太像，挑錯的風險高，要講出來
+        finite = [r for r in ranking if r[2] is None]
+        if len(finite) >= 2 and finite[1][1] < finite[0][1] * 2.0:
+            messagebox.showwarning(
+                "挑選結果可能不可靠",
+                f"最像的是 '{best}' ({finite[0][1]:.1f}px)，但第二名 "
+                f"'{finite[1][0]}' ({finite[1][1]:.1f}px) 很接近。\n\n"
+                f"兩組標準品的外形太相似，自動挑選分不出來，請手動確認。")
+        self.status_var.set(f"自動挑選 -> '{best}'   (對位誤差: {detail})")
 
     def _save_profile(self):
         """

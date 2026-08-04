@@ -37,7 +37,7 @@ from PIL import Image, ImageTk
 import inspection
 import segment_cache
 from main import (RoiDefinition, run_pipeline, auto_find_matching_object, DEFAULT_CONFIG,
-                   imwrite_unicode)
+                   imwrite_unicode, create_roi_from_rect)
 from sam2_segment import Sam2Segmenter, Sam2Config, load_image_bgr
 
 CANVAS_W, CANVAS_H = 660, 540
@@ -100,6 +100,7 @@ class BladeInspectorGUI(tk.Tk):
         self.golden_path_var = tk.StringVar()
         self.sample_path_var = tk.StringVar()
         self.roi_path_var = tk.StringVar(value="golden_profiles/default/roi.json")
+        self.profile_var = tk.StringVar(value="default")   # 目前使用的標準品檔
         self.out_path_var = tk.StringVar(value="output/result.png")
         self.method_var = tk.StringVar(value="auto")
         self.segmenter_var = tk.StringVar(value="sam2")
@@ -146,6 +147,25 @@ class BladeInspectorGUI(tk.Tk):
         steps.pack(fill="x")
         ttk.Label(steps, textvariable=self.steps_var,
                   font=("Segoe UI", 10, "bold"), foreground="#0a5").pack(side="left")
+
+        # --- 標準品檔管理 ---
+        # 一片刀有正反兩面，多個料號就會有多組標準品 (例如 2 個料號 x 正反
+        # = 4 組)。每一組各自記住自己的遮罩/輪廓/ROI，這裡負責切換與建檔。
+        gp = ttk.LabelFrame(self, text="標準品檔 (正反面 / 不同料號各建一組)", padding=8)
+        gp.pack(fill="x", padx=10, pady=(6, 0))
+        ttk.Label(gp, text="目前使用:").pack(side="left")
+        self.profile_combo = ttk.Combobox(gp, textvariable=self.profile_var, width=22,
+                                           state="readonly")
+        self.profile_combo.pack(side="left", padx=4)
+        self.profile_combo.bind("<<ComboboxSelected>>", lambda e: self._load_profile())
+        ttk.Button(gp, text="載入", width=6,
+                   command=self._load_profile).pack(side="left", padx=2)
+        ttk.Button(gp, text="另存為標準品...", width=15,
+                   command=self._save_profile).pack(side="left", padx=2)
+        ttk.Button(gp, text="刪除", width=6,
+                   command=self._delete_profile).pack(side="left", padx=2)
+        self.profile_info = ttk.Label(gp, text="", foreground="#666")
+        self.profile_info.pack(side="left", padx=(10, 0))
 
         # --- 檔案選擇 ---
         top = ttk.LabelFrame(self, text="步驟1: 選擇影像", padding=8)
@@ -297,23 +317,33 @@ class BladeInspectorGUI(tk.Tk):
     # ------------------------------------------------------------------
     # 影像載入 + SAM2 embedding
     # ------------------------------------------------------------------
-    def _autoload_golden_profile(self, name: str = "default") -> bool:
-        """
-        golden_profiles/<name> 已經用 inspection.py register 建檔過的話，
-        直接把它讀回來當標準品用 (影像/遮罩/輪廓都是建檔時存好的，不必重點)。
-        使用者只想丟缺陷圖進來看結果，不該每次開程式都要重選+重點標準品。
+    def _refresh_profile_list(self, select: str = None):
+        """重新抓一次已建檔的標準品清單。"""
+        names = inspection.list_goldens()
+        self.profile_combo["values"] = names
+        if select and select in names:
+            self.profile_var.set(select)
+        elif self.profile_var.get() not in names:
+            self.profile_var.set(names[0] if names else "")
+        self._refresh_profile_info()
+        return names
 
-        找不到檔案或讀取失敗都靜默跳過 (維持原本手動選標準品的流程)，
-        不彈錯誤視窗——這只是「有的話就順手用」，不是必要條件。
-        """
-        if self.golden.result is not None:
-            return True
+    def _refresh_profile_info(self):
+        name = self.profile_var.get()
+        if not name:
+            self.profile_info.config(text="尚未建立任何標準品檔", foreground="#c00")
+            return
         try:
-            profile = inspection.load_golden(name)
-        except Exception as e:
-            print(f"[GoldenProfile] 沒有可自動載入的標準品檔 '{name}': {e}")
-            return False
+            roi = inspection.load_roi_for_golden(name)
+        except Exception:
+            roi = None
+        self.profile_info.config(
+            text=(f"已設定偵測範圍 (輪廓 {roi.start_idx}-{roi.end_idx})" if roi
+                  else "⚠ 這組還沒框選 ROI —— 不框的話刃口掃描不會執行"),
+            foreground="#666" if roi else "#c60")
 
+    def _apply_profile(self, profile, name: str, note: str = "") -> None:
+        """把載入的標準品檔套進畫面狀態。"""
         self.golden.path = profile.source_image
         self.golden.image_bgr = profile.result.image
         self.golden.result = profile.result
@@ -322,12 +352,114 @@ class BladeInspectorGUI(tk.Tk):
         self.golden.candidate_index = 0
         self.golden.embedding_ready = False
         self.golden_path_var.set(profile.source_image)
-        if profile.roi is not None:
-            self.roi_rect_original = tuple(profile.roi.rect)
+        # ROI 跟著這一組標準品走 —— 正反面的刃口位置不同，共用一個 roi.json
+        # 會把另一面的範圍套到這一面上
+        self.roi_path_var.set(f"golden_profiles/{name}/roi.json")
+        self.roi_rect_original = tuple(profile.roi.rect) if profile.roi is not None else None
+        self.profile_var.set(name)
+        self._refresh_profile_info()
         self._render()
         self._refresh_steps()
-        self.status_var.set(
-            f"已自動載入建檔標準品 '{name}'，可直接選擇待測樣品影像。")
+        self.status_var.set(note or f"已載入標準品檔 '{name}'，可直接選擇待測樣品影像。")
+
+    def _load_profile(self, name: str = None) -> bool:
+        """切換到指定的標準品檔 (影像/遮罩/輪廓/ROI 全部換成那一組的)。"""
+        name = name or self.profile_var.get()
+        if not name:
+            return False
+        try:
+            profile = inspection.load_golden(name)
+        except Exception as e:
+            messagebox.showerror("錯誤", f"載入標準品檔 '{name}' 失敗:\n{e}")
+            return False
+        self._apply_profile(profile, name)
+        return True
+
+    def _save_profile(self):
+        """
+        把目前畫面上的標準品 (含已框選的 ROI) 存成一組標準品檔。
+
+        用 save_golden_from_result 而不是 register_golden: 存的是使用者
+        在畫面上確認過的那個分割結果，重跑 SAM2 會得到不一樣的輪廓。
+        """
+        if self.golden.result is None:
+            messagebox.showwarning("尚未分割",
+                                    "請先在「標準品」分頁點擊刀片完成分割，再存成標準品檔。")
+            return
+        from tkinter import simpledialog
+        name = simpledialog.askstring(
+            "另存為標準品",
+            "取一個好認的名字，例如:\n"
+            "  partA_front / partA_back / partB_front / partB_back\n\n"
+            "名稱:", parent=self)
+        if not name:
+            return
+        name = name.strip().replace(os.sep, "_").replace("/", "_")
+        if not name:
+            return
+        if name in inspection.list_goldens() and not messagebox.askyesno(
+                "覆蓋確認", f"標準品檔 '{name}' 已存在，要覆蓋嗎?\n"
+                            f"(它已框選的 ROI 會保留)"):
+            return
+        try:
+            inspection.save_golden_from_result(
+                self.golden.result, self.golden.path or "", name,
+                segmenter=self.segmenter_var.get(), scale=None,
+                roi_rect=self.roi_rect_original)
+            # ROI 是跟著標準品檔走的，一起存進這一組底下
+            if self.roi_rect_original is not None:
+                h, w = self.golden.result.mask.shape[:2]
+                roi = create_roi_from_rect(self.golden.result.contour,
+                                            self.roi_rect_original, (w, h),
+                                            DEFAULT_CONFIG.resample)
+                inspection.save_roi_for_golden(name, roi)
+        except Exception as e:
+            messagebox.showerror("錯誤", f"建檔失敗:\n{e}")
+            return
+        self._refresh_profile_list(select=name)
+        self.roi_path_var.set(f"golden_profiles/{name}/roi.json")
+        self.status_var.set(f"已存成標準品檔 '{name}'。")
+
+    def _delete_profile(self):
+        name = self.profile_var.get()
+        if not name:
+            return
+        if not messagebox.askyesno("刪除確認",
+                                    f"確定要刪除標準品檔 '{name}' 嗎?\n"
+                                    f"它的遮罩、輪廓與 ROI 都會一併刪掉，無法復原。"):
+            return
+        try:
+            inspection.delete_golden(name)
+        except Exception as e:
+            messagebox.showerror("錯誤", f"刪除失敗:\n{e}")
+            return
+        names = self._refresh_profile_list()
+        self.status_var.set(f"已刪除標準品檔 '{name}'。"
+                            + (f" 目前使用 '{names[0]}'。" if names else ""))
+
+    def _autoload_golden_profile(self, name: str = None) -> bool:
+        """
+        開程式時把已建檔的標準品直接讀回來 (影像/遮罩/輪廓都是建檔時存好的)。
+        使用者只想丟缺陷圖進來看結果，不該每次都要重選+重點標準品。
+
+        找不到檔案或讀取失敗都靜默跳過 (維持原本手動選標準品的流程)，
+        不彈錯誤視窗——這只是「有的話就順手用」，不是必要條件。
+        """
+        names = self._refresh_profile_list()
+        if self.golden.result is not None:
+            return True
+        name = name or (self.profile_var.get() if self.profile_var.get() in names
+                        else (names[0] if names else None))
+        if not name:
+            print("[GoldenProfile] 目前沒有任何標準品檔可自動載入")
+            return False
+        try:
+            profile = inspection.load_golden(name)
+        except Exception as e:
+            print(f"[GoldenProfile] 沒有可自動載入的標準品檔 '{name}': {e}")
+            return False
+        self._apply_profile(profile, name,
+                            note=f"已自動載入標準品檔 '{name}'，可直接選擇待測樣品影像。")
         return True
 
     def _pick_image(self, slot: _ImageSlot):

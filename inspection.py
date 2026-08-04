@@ -372,7 +372,14 @@ def register_golden(image_path: str, name: str = "default",
         note=note, result=result,
     )
 
-    d, pj, pm, pc, pp = _profile_paths(name)
+    return _write_profile(profile)
+
+
+def _write_profile(profile: GoldenProfile) -> GoldenProfile:
+    """把 GoldenProfile 落地到 golden_profiles/<name>/。"""
+    result = profile.result
+    w = result.mask.shape[1]
+    d, pj, pm, pc, pp = _profile_paths(profile.name)
     os.makedirs(d, exist_ok=True)
     core.imwrite_unicode(pm, result.mask)
     np.save(pc, np.asarray(result.contour, dtype=np.float32))
@@ -381,8 +388,47 @@ def register_golden(image_path: str, name: str = "default",
     with open(pj, "w", encoding="utf-8") as f:
         json.dump(profile.to_dict(), f, ensure_ascii=False, indent=2)
     # 重新 register 同名標準品不該把之前設好的偵測範圍洗掉
-    profile.roi = load_roi_for_golden(name)
+    profile.roi = load_roi_for_golden(profile.name)
     return profile
+
+
+def save_golden_from_result(result, source_image: str, name: str,
+                             segmenter: str = DEFAULT_SEGMENTER, scale: float = None,
+                             roi_rect=None, note: str = "") -> GoldenProfile:
+    """
+    用「已經算好並在畫面上確認過的分割結果」建標準品檔，不重新分割。
+
+    GUI 一定要走這條而不是 register_golden: SAM2 的遮罩無法只靠點擊座標
+    重現，重跑一次會得到不一樣的輪廓，使用者看到的綠線就跟實際存檔的
+    輪廓對不上了 (同樣的理由見 gui 傳 golden_result 進 run_pipeline 的註解)。
+
+    scale=None 會用「結果影像寬 / 原始照片寬」自己算出來。不要寫死 1.0——
+    從既有標準品檔載入的結果已經是縮過的 (例如 0.25x)，標錯倍率會讓
+    之後回推原始照片座標的缺陷位置整個偏掉。
+    """
+    if scale is None:
+        scale = 1.0
+        try:
+            src = core.imread_unicode(source_image, cv2.IMREAD_COLOR)
+            if src is not None and src.shape[1]:
+                scale = result.mask.shape[1] / float(src.shape[1])
+        except Exception:
+            pass
+    profile = _make_profile_from_result(name, source_image, result,
+                                         segmenter=segmenter, scale=scale)
+    profile.roi_rect = list(roi_rect) if roi_rect is not None else None
+    profile.note = note
+    return _write_profile(profile)
+
+
+def delete_golden(name: str) -> bool:
+    """刪掉一個標準品檔 (含它的 ROI)。回傳有沒有真的刪到東西。"""
+    import shutil
+    d = _profile_paths(name)[0]
+    if not os.path.isdir(d):
+        return False
+    shutil.rmtree(d)
+    return True
 
 
 def load_golden(name: str = "default") -> GoldenProfile:

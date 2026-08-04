@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import tkinter as tk
@@ -120,6 +121,13 @@ class BladeInspectorGUI(tk.Tk):
         self.last_summary = None
         self.view_var = tk.StringVar(value="visualization")
         self.result_views = {}         # view key -> 圖檔路徑
+        # 結果圖的縮放/平移狀態。刃口展開圖又長又扁，縮到畫布寬度後細節
+        # 全糊掉，一定要能放大看，所以這裡保留原圖再自己做視窗變換。
+        self.result_src = None         # 原始 PIL Image (全解析度)
+        self.view_fit_scale = 1.0      # 整張剛好塞滿畫布的倍率
+        self.view_scale = 1.0          # 目前倍率 (畫布 px / 原圖 px)
+        self.view_origin = [0.0, 0.0]  # 畫布左上角對應的原圖座標
+        self._pan_from = None
 
         self._build_layout()
         self._refresh_steps()
@@ -211,12 +219,24 @@ class BladeInspectorGUI(tk.Tk):
         for label, key in VIEW_CHOICES:
             ttk.Radiobutton(view_row, text=label, value=key, variable=self.view_var,
                             command=self._on_view_change).pack(side="left", padx=2)
+        self.zoom_label = ttk.Label(view_row, text="100%", width=6, foreground="#333")
+        self.zoom_label.pack(side="left", padx=(10, 0))
+        ttk.Button(view_row, text="重設", width=5,
+                   command=lambda: self._fit_view(render=True)).pack(side="left")
         self.view_hint = ttk.Label(view_row, text="", foreground="#666")
         self.view_hint.pack(side="left", padx=(10, 0))
 
         self.result_canvas = tk.Canvas(res, width=RESULT_CANVAS_W,
-                                        height=RESULT_CANVAS_H, bg="white")
+                                        height=RESULT_CANVAS_H, bg="white",
+                                        cursor="fleur")
         self.result_canvas.pack(padx=4, pady=4)
+        # 滾輪縮放 (以游標為中心) / 拖曳平移 / 雙擊還原
+        self.result_canvas.bind("<MouseWheel>", self._on_result_wheel)
+        self.result_canvas.bind("<Button-4>", self._on_result_wheel)   # Linux 滾輪上
+        self.result_canvas.bind("<Button-5>", self._on_result_wheel)   # Linux 滾輪下
+        self.result_canvas.bind("<ButtonPress-1>", self._on_result_pan_start)
+        self.result_canvas.bind("<B1-Motion>", self._on_result_pan_move)
+        self.result_canvas.bind("<Double-Button-1>", lambda e: self._fit_view(render=True))
 
         info = ttk.Frame(res)
         info.pack(fill="x", padx=4, pady=(4, 0))
@@ -953,31 +973,110 @@ class BladeInspectorGUI(tk.Tk):
         except Exception as e:
             self.after(0, self._on_run_err, e)
 
+    def _placeholder(self, text: str, color: str):
+        self.result_src = None
+        self.result_photo = None
+        self.result_canvas.delete("all")
+        self.result_canvas.create_text(RESULT_CANVAS_W // 2, RESULT_CANVAS_H // 2,
+                                        anchor="center", fill=color, text=text)
+        self.zoom_label.config(text="--")
+
     def _on_view_change(self):
-        """切換結果檢視。圖比畫布大就等比縮到裝得下，不裁切。"""
+        """切換結果檢視。載入原圖後回到「整張剛好塞滿」的狀態。"""
         key = self.view_var.get()
         path = self.result_views.get(key)
         self.view_hint.config(text=VIEW_HINTS.get(key, ""))
 
-        self.result_canvas.delete("all")
         if not path:
-            self.result_photo = None
-            self.result_canvas.create_text(
-                RESULT_CANVAS_W // 2, RESULT_CANVAS_H // 2, anchor="center",
-                fill="#999", text="這張圖這次沒有產生\n(標準品沒設 ROI 時不會有刃口展開圖)")
+            self._placeholder("這張圖這次沒有產生\n(標準品沒設 ROI 時不會有刃口展開圖)",
+                               "#999")
             return
         try:
-            img = Image.open(path).convert("RGB")
-            w, h = img.size
-            s = min(RESULT_CANVAS_W / w, RESULT_CANVAS_H / h)
-            disp = img.resize((max(1, int(w * s)), max(1, int(h * s))), Image.LANCZOS)
-            self.result_photo = ImageTk.PhotoImage(disp)
-            self.result_canvas.create_image(0, 0, anchor="nw", image=self.result_photo)
+            self.result_src = Image.open(path).convert("RGB")
         except Exception as e:
-            self.result_photo = None
-            self.result_canvas.create_text(
-                RESULT_CANVAS_W // 2, RESULT_CANVAS_H // 2, anchor="center",
-                fill="#c00", text=f"讀取失敗\n{e}")
+            self._placeholder(f"讀取失敗\n{e}", "#c00")
+            return
+        self._fit_view(render=True)
+
+    def _fit_view(self, render: bool = False):
+        """回到整張圖剛好塞進畫布的狀態 (縮放 100% 的定義)。"""
+        if self.result_src is None:
+            return
+        w, h = self.result_src.size
+        self.view_fit_scale = min(RESULT_CANVAS_W / w, RESULT_CANVAS_H / h)
+        self.view_scale = self.view_fit_scale
+        self.view_origin = [0.0, 0.0]
+        if render:
+            self._render_view()
+
+    def _render_view(self):
+        """
+        依目前的縮放/平移把結果圖畫到畫布上。
+
+        只從原圖裁出「看得到的那一塊」再放大，不是把整張圖放大後裁切 ——
+        否則放大 10 倍時會先做出一張上億像素的中間影像。
+        """
+        img = self.result_src
+        if img is None:
+            return
+        w, h = img.size
+        s = self.view_scale
+
+        # 畫布對應到原圖上的可視範圍
+        vw, vh = RESULT_CANVAS_W / s, RESULT_CANVAS_H / s
+        ox, oy = self.view_origin
+        # 圖比視窗小的方向置中，比視窗大的方向夾住不讓它被拖到空白處
+        ox = (w - vw) / 2.0 if vw >= w else min(max(ox, 0.0), w - vw)
+        oy = (h - vh) / 2.0 if vh >= h else min(max(oy, 0.0), h - vh)
+        self.view_origin = [ox, oy]
+
+        box = (math.floor(ox), math.floor(oy),
+               math.ceil(ox + vw), math.ceil(oy + vh))
+        crop = img.crop(box)                      # 超出邊界的部分 PIL 會補黑
+        dw = max(1, int(round((box[2] - box[0]) * s)))
+        dh = max(1, int(round((box[3] - box[1]) * s)))
+        # 放大時用 NEAREST 才看得到真正的像素 (熱圖要判讀單一像素的顏色)，
+        # 縮小時用 LANCZOS 保住細線不斷掉
+        resample = Image.NEAREST if s > 1.5 else Image.LANCZOS
+        crop = crop.resize((dw, dh), resample)
+
+        frame = Image.new("RGB", (RESULT_CANVAS_W, RESULT_CANVAS_H), "white")
+        frame.paste(crop, (int(round((box[0] - ox) * s)), int(round((box[1] - oy) * s))))
+
+        self.result_photo = ImageTk.PhotoImage(frame)
+        self.result_canvas.delete("all")
+        self.result_canvas.create_image(0, 0, anchor="nw", image=self.result_photo)
+        self.zoom_label.config(text=f"{100.0 * s / max(self.view_fit_scale, 1e-9):.0f}%")
+
+    def _on_result_wheel(self, event):
+        """滾輪縮放，以游標所指的那一點為中心 (該點在畫面上不動)。"""
+        if self.result_src is None:
+            return
+        up = getattr(event, "delta", 0) > 0 or getattr(event, "num", 0) == 4
+        old = self.view_scale
+        # 下限 = 整張塞滿 (不讓人縮到比視窗還小)，上限 = 20 倍
+        new = min(max(old * (1.25 if up else 1 / 1.25), self.view_fit_scale),
+                  self.view_fit_scale * 20.0)
+        if abs(new - old) < 1e-9:
+            return
+        # 游標下的原圖座標，縮放前後要相同
+        sx = self.view_origin[0] + event.x / old
+        sy = self.view_origin[1] + event.y / old
+        self.view_scale = new
+        self.view_origin = [sx - event.x / new, sy - event.y / new]
+        self._render_view()
+
+    def _on_result_pan_start(self, event):
+        self._pan_from = (event.x, event.y, list(self.view_origin))
+
+    def _on_result_pan_move(self, event):
+        if self.result_src is None or self._pan_from is None:
+            return
+        x0, y0, origin0 = self._pan_from
+        s = self.view_scale
+        self.view_origin = [origin0[0] - (event.x - x0) / s,
+                            origin0[1] - (event.y - y0) / s]
+        self._render_view()
 
     def _on_run_ok(self, summary: dict):
         self._running = False

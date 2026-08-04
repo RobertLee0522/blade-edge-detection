@@ -44,6 +44,21 @@ RESULT_CANVAS_W, RESULT_CANVAS_H = 880, 440
 
 DONE, TODO = "✔", "○"
 
+# 結果檢視: (按鈕文字, summary/files 的 key)
+VIEW_CHOICES = [
+    ("疊圖", "visualization"),
+    ("相減", "diff"),
+    ("偏差熱圖", "heatmap"),
+    ("刃口展開", "edge_scan"),
+]
+
+VIEW_HINTS = {
+    "visualization": "缺陷圈在原始照片上",
+    "diff": "白=兩者都有料　紅=缺料　藍=多料　灰=容差內忽略",
+    "heatmap": "缺料深度色階，不套門檻。洋紅=ROI，標籤含被排除的原因",
+    "edge_scan": "沿 ROI 展開的刃口帶，抓輪廓沒變的裂痕/崩損 (自動門檻不可靠，請目視)",
+}
+
 
 class _ImageSlot:
     """一張影像 (標準品或樣品) 的完整狀態。"""
@@ -103,6 +118,8 @@ class BladeInspectorGUI(tk.Tk):
         self.photo = None
         self.result_photo = None
         self.last_summary = None
+        self.view_var = tk.StringVar(value="visualization")
+        self.result_views = {}         # view key -> 圖檔路徑
 
         self._build_layout()
         self._refresh_steps()
@@ -185,6 +202,18 @@ class BladeInspectorGUI(tk.Tk):
 
         res = ttk.LabelFrame(right, text="步驟5: 比對結果", padding=6)
         res.pack(fill="both", expand=True)
+
+        # 檢視切換: 同一次比對會產生好幾張圖，各自回答不同問題 ——
+        # 判 OK 但肉眼有瑕疵時，要看的是「熱圖」跟「刃口展開」而不是疊圖。
+        view_row = ttk.Frame(res)
+        view_row.pack(fill="x", padx=4, pady=(0, 4))
+        ttk.Label(view_row, text="檢視:").pack(side="left")
+        for label, key in VIEW_CHOICES:
+            ttk.Radiobutton(view_row, text=label, value=key, variable=self.view_var,
+                            command=self._on_view_change).pack(side="left", padx=2)
+        self.view_hint = ttk.Label(view_row, text="", foreground="#666")
+        self.view_hint.pack(side="left", padx=(10, 0))
+
         self.result_canvas = tk.Canvas(res, width=RESULT_CANVAS_W,
                                         height=RESULT_CANVAS_H, bg="white")
         self.result_canvas.pack(padx=4, pady=4)
@@ -912,6 +941,9 @@ class BladeInspectorGUI(tk.Tk):
                     method=method, roi=captured.get("roi"))
                 inspection.save_results(report)
                 summary["report_dir"] = report.out_dir
+                # 讓「檢視」切換用得到這幾張圖。熱圖與刃口展開是 save_results
+                # 產的，路徑只有 report.files 知道。
+                summary["result_files"] = dict(report.files)
             except Exception as e:
                 # 這一步失敗不該讓整次比對白費 —— 畫面上的結果照樣顯示，
                 # 只是少了存檔的完整報告，印出來讓人知道就好。
@@ -920,6 +952,32 @@ class BladeInspectorGUI(tk.Tk):
             self.after(0, self._on_run_ok, summary)
         except Exception as e:
             self.after(0, self._on_run_err, e)
+
+    def _on_view_change(self):
+        """切換結果檢視。圖比畫布大就等比縮到裝得下，不裁切。"""
+        key = self.view_var.get()
+        path = self.result_views.get(key)
+        self.view_hint.config(text=VIEW_HINTS.get(key, ""))
+
+        self.result_canvas.delete("all")
+        if not path:
+            self.result_photo = None
+            self.result_canvas.create_text(
+                RESULT_CANVAS_W // 2, RESULT_CANVAS_H // 2, anchor="center",
+                fill="#999", text="這張圖這次沒有產生\n(標準品沒設 ROI 時不會有刃口展開圖)")
+            return
+        try:
+            img = Image.open(path).convert("RGB")
+            w, h = img.size
+            s = min(RESULT_CANVAS_W / w, RESULT_CANVAS_H / h)
+            disp = img.resize((max(1, int(w * s)), max(1, int(h * s))), Image.LANCZOS)
+            self.result_photo = ImageTk.PhotoImage(disp)
+            self.result_canvas.create_image(0, 0, anchor="nw", image=self.result_photo)
+        except Exception as e:
+            self.result_photo = None
+            self.result_canvas.create_text(
+                RESULT_CANVAS_W // 2, RESULT_CANVAS_H // 2, anchor="center",
+                fill="#c00", text=f"讀取失敗\n{e}")
 
     def _on_run_ok(self, summary: dict):
         self._running = False
@@ -960,16 +1018,17 @@ class BladeInspectorGUI(tk.Tk):
             f"最深 {summary['max_defect_depth_px']:.1f} px",
         ]
         self.detail_label.config(text="\n".join(lines))
-        try:
-            img = Image.open(summary["visualization"]).convert("RGB")
-            w, h = img.size
-            s = min(RESULT_CANVAS_W / w, RESULT_CANVAS_H / h)
-            disp = img.resize((max(1, int(w * s)), max(1, int(h * s))), Image.LANCZOS)
-            self.result_photo = ImageTk.PhotoImage(disp)
-            self.result_canvas.delete("all")
-            self.result_canvas.create_image(0, 0, anchor="nw", image=self.result_photo)
-        except Exception:
-            pass
+
+        # 收集這次比對產出的各種檢視。疊圖一定有 (run_pipeline 直接產)，
+        # 其餘來自 save_results；存檔失敗時就只剩疊圖，對應的按鈕會停用。
+        files = summary.get("result_files", {}) or {}
+        self.result_views = {"visualization": summary.get("visualization")}
+        for key in ("diff", "heatmap", "edge_scan"):
+            if files.get(key) and os.path.exists(files[key]):
+                self.result_views[key] = files[key]
+        if self.view_var.get() not in self.result_views:
+            self.view_var.set("visualization")
+        self._on_view_change()
 
         # 殘差過大代表兩張輪廓沒真的對上，此時損耗% 不可信，主動提醒。
         # 看的是 robust 版本 —— 平均殘差會被缺陷本身拉高，用它會對正常的

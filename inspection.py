@@ -30,6 +30,7 @@ import cv2
 import numpy as np
 
 import main as core
+import edge_scan
 import segment_cache
 
 PROFILE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "golden_profiles")
@@ -910,6 +911,34 @@ def build_report_dict(r: InspectionResult) -> dict:
     }
 
 
+def run_edge_scan(r: InspectionResult, cfg: "edge_scan.EdgeScanConfig" = None):
+    """
+    沿 ROI 掃描刃口外觀，抓「輪廓沒變、但表面有裂痕/崩損」的缺陷。
+
+    直接沿用 r 裡已經算好的對齊結果，不重跑分割。需要標準品有設 ROI ——
+    沒有 ROI 就不知道要掃哪一段刃口。
+
+    重要: 這是輔助判讀用的圖，自動門檻目前不可靠 (會誤報尖端、漏掉真缺陷)，
+    詳見 edge_scan 模組開頭的「現況與限制」。不要拿它的 n_anomalies 當判定。
+    """
+    roi = r.profile.roi
+    if roi is None or not getattr(roi, "n_points", None):
+        return None, None
+
+    golden = r.golden
+    h, w = golden.image.shape[:2]
+    img_aligned = cv2.warpAffine(r.sample_used.image, r.align_matrix, (w, h),
+                                  flags=cv2.INTER_LINEAR)
+    mask_aligned = cv2.warpAffine(r.sample_used.mask, r.align_matrix, (w, h),
+                                   flags=cv2.INTER_NEAREST)
+    resampled, _ = core.canonical_resample(golden.contour, roi.n_points)
+    arc = resampled[core.roi_index_slice(roi.n_points, roi.start_idx, roi.end_idx)]
+
+    res = edge_scan.scan_edge(img_aligned, mask_aligned, arc,
+                               golden_image=golden.image, golden_mask=golden.mask, cfg=cfg)
+    return res, img_aligned
+
+
 def save_results(r: InspectionResult, out_root: str = RESULT_ROOT) -> InspectionResult:
     """以樣品影像檔名為資料夾與檔名，把所有資訊存下來。"""
     stem = r.sample_stem
@@ -944,6 +973,19 @@ def save_results(r: InspectionResult, out_root: str = RESULT_ROOT) -> Inspection
     # 還是「偵測到了但被門檻擋掉」。
     files["heatmap"] = path("heatmap.png")
     core.save_deviation_heatmap(r.diff, files["heatmap"])
+
+    # 刃口外觀掃描: 遮罩相減看不到「輪廓沒變的裂痕/崩損」，這張展開圖補那個洞。
+    # 失敗不該讓整份報告作廢 —— 少一張輔助圖而已，印出來讓人知道就好。
+    try:
+        scan, img_aligned = run_edge_scan(r)
+        if scan is not None:
+            files["edge_scan"] = path("edgescan.png")
+            core.imwrite_unicode(files["edge_scan"], edge_scan.render_edge_scan(scan))
+            files["edge_scan_on_image"] = path("edgescan_on_image.png")
+            core.imwrite_unicode(files["edge_scan_on_image"],
+                                  edge_scan.draw_on_image(img_aligned, scan))
+    except Exception as e:
+        print(f"[EdgeScan] 刃口掃描失敗 (不影響其他結果): {e}")
 
     files["golden_mask"] = path("mask_golden.png")
     core.imwrite_unicode(files["golden_mask"], r.diff.golden_mask)

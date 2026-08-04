@@ -866,6 +866,20 @@ class BladeInspectorGUI(tk.Tk):
     def _run_worker(self, golden, sample, roi_path, roi_rect, method, out_path,
                      gclick, gresult, sresult, segmenter):
         try:
+            # SAM2 分割需在全解析度執行才準確，但對齊比對需要在工作解析度
+            # (~750~1000px) 執行，否則 ICP/ORB 的絕對像素門檻會完全失效
+            # (p90 從 2px 惡化到 135px)。
+            # 若 golden 來自 profile (例如 756×1008)，而 sample 在全解析度
+            # (例如 3024×4032)，先把 sample 縮到 golden 的工作解析度，
+            # 再送進 run_pipeline 做對齊偵測 —— ROI 座標系跟著 golden 走，
+            # 縮的是 sample，完全不影響 ROI。
+            if gresult is not None and sresult is not None:
+                g_dim = max(gresult.mask.shape[:2])
+                s_dim = max(sresult.mask.shape[:2])
+                if s_dim > g_dim * 1.5:
+                    pre_scale = g_dim / s_dim
+                    sresult = inspection.downscale_result(sresult, pre_scale, sample)
+
             captured = {}
             summary = run_pipeline(
                 golden_path=golden, sample_path=sample, roi_path=roi_path,
@@ -879,16 +893,19 @@ class BladeInspectorGUI(tk.Tk):
             # 另外把完整結果 (overlay/diff/遮罩/每個缺陷特寫/文字報告) 存到
             # output/results/<樣品檔名>/ —— captured 裡是這次實際用掉的分割結果，
             # 就算步驟3是自動比對出來的也一樣，保證存檔內容與畫面上看到的一致。
-            #
-            # 這裡要先縮小才能拿去對齊: GUI 的 SAM2 分割是在全解析度做的
-            # (手機照片動輒 3000~4000px 寬)，但 main.DEFAULT_CONFIG.alignment
-            # 的門檻是針對 ~750~1000px 工作影像調的絕對像素值，直接在全解析度
-            # 對齊實測會完全跑偏 (p90 從 2px 惡化到 135px)。只在這裡縮小、
-            # 不動 run_pipeline 本身的解析度，避免牽動 ROI 的座標系。
+            # 若 sample 是 run_pipeline 自動比對找到的 (sresult 原本為 None)，
+            # 它可能仍在全解析度；重新用同樣的邏輯確認尺寸，確保比對解析度一致。
             try:
-                gscale = inspection.auto_geometry_scale(captured["golden"])
-                g_small = inspection.downscale_result(captured["golden"], gscale, golden)
-                s_small = inspection.downscale_result(captured["sample"], gscale, sample)
+                g_dim = max(captured["golden"].mask.shape[:2])
+                s_dim = max(captured["sample"].mask.shape[:2])
+                if s_dim > g_dim * 1.5:
+                    gscale = g_dim / s_dim
+                    g_small = captured["golden"]
+                    s_small = inspection.downscale_result(captured["sample"], gscale, sample)
+                else:
+                    gscale = inspection.auto_geometry_scale(captured["golden"])
+                    g_small = inspection.downscale_result(captured["golden"], gscale, golden)
+                    s_small = inspection.downscale_result(captured["sample"], gscale, sample)
                 report = inspection.inspect_from_results(
                     g_small, golden, s_small, sample,
                     golden_name="gui_session", segmenter=segmenter, scale=gscale,

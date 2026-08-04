@@ -547,12 +547,13 @@ def _run_inspection(profile: GoldenProfile, sample, sample_path: str,
     sample_used, M, p90, mirrored, align_method, align_res = align_to_golden(
         golden, sample, cfg.alignment, method=method, allow_mirror=allow_mirror)
 
-    # 標準品有設定偵測範圍 (例如「只看某一段斜面」) 就自動套用限制。
-    # cfg 可能是共用的 DEFAULT_CONFIG，不能直接改它的 mask_diff，
-    # 否則這個限制會滲漏到其他沒設 ROI 的標準品上。
+    # ROI 的用途是限制「輪廓掃描 (detect_defects)」的範圍，
+    # 遮罩相減的設計初衷則是「抓到 ROI 以外的缺角/裂痕」——兩者職責不同。
+    # 舊做法: 只要 profile.roi 存在就把遮罩相減也限縮到 ROI 範圍，
+    # 結果 ROI 外的真實缺陷全被標成 out_of_scope 而被丟棄 (見 bug report)。
+    # 新做法: 遮罩相減永遠掃整片刀；若使用者明確需要限縮，
+    # 請在 cfg.mask_diff.restrict_to_roi=True 顯式啟用。
     mask_diff_cfg = cfg.mask_diff
-    if profile.roi is not None and not mask_diff_cfg.restrict_to_roi:
-        mask_diff_cfg = _dc_replace(mask_diff_cfg, restrict_to_roi=True)
 
     diff = core.detect_defects_by_mask_diff(
         golden, sample_used, M, roi=profile.roi, cfg=mask_diff_cfg,

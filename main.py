@@ -132,7 +132,9 @@ class MaskDiffConfig:
     # 道理很簡單: 一塊差異區域如果最寬的地方也只有容差等級，那它和「邊界錯開
     # 一點點」在幾何上根本沒有區別，沒有證據說它是缺陷。真的缺角/裂痕會在
     # 某處明顯深過對位誤差。設 0 可關閉這個過濾。
-    min_thickness_k: float = 2.5
+    # 2.5 → 2.0: 實測薄片缺角 (最粗 8.79px，容差 ~3.75px) 在 2.5 倍率下
+    # 仍被歸為 borderline；2.0 提供足夠的抗雜訊能力，同時能偵測到此類缺陷。
+    min_thickness_k: float = 2.0
     # 只回報缺料(missing)還是連多料(extra)一起回報
     report_extra: bool = True
 
@@ -2135,11 +2137,11 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
     diff = None
     diff_path = None
     if cfg.mask_diff.enabled:
-        # 有帶 ROI 進來 (拖曳框選 / 讀取既有 roi.json) 就代表使用者只想看那段範圍，
-        # 否則遮罩相減預設連 ROI 外的缺陷都一起抓，使用者會覺得 ROI 完全沒生效。
+        # 遮罩相減不因 ROI 存在而自動限縮偵測範圍。
+        # ROI 只限制輪廓掃描 (上方 detect_defects)，遮罩相減的優勢
+        # 正是能抓到 ROI 以外的缺角/裂痕；若需要限縮請明確設
+        # cfg.mask_diff.restrict_to_roi=True。
         mask_diff_cfg = cfg.mask_diff
-        if roi is not None and not mask_diff_cfg.restrict_to_roi:
-            mask_diff_cfg = _dc_replace(mask_diff_cfg, restrict_to_roi=True)
         diff = detect_defects_by_mask_diff(
             golden, sample, align_matrix, roi=roi, cfg=mask_diff_cfg,
             alignment_residual_px=robust_res)

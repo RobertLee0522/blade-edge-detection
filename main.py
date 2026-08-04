@@ -1241,6 +1241,7 @@ class MaskDiffResult:
     residual_px: float = 0.0        # 實際採用的對位誤差 (p90)
     trusted: bool = True            # 兩個形狀有沒有真的對上
     trust_limit_px: float = 0.0     # 判定可信與否的門檻
+    roi_arc: np.ndarray = None      # ROI 弧線 (補邊座標系)，沒設 ROI 就是 None
 
     @property
     def missing_blobs(self) -> List["DiffBlob"]:
@@ -1513,6 +1514,7 @@ def detect_defects_by_mask_diff(golden, sample, align_matrix: np.ndarray,
         missing_mask=missing, extra_mask=extra,
         blobs=blobs, tolerance_px=tol, pad=pad, golden_area_px2=golden_area,
         residual_px=res, trusted=bool(res <= trust_limit), trust_limit_px=trust_limit,
+        roi_arc=arc_pts_padded,
     )
 
 
@@ -1532,6 +1534,162 @@ def save_diff_debug_image(diff: MaskDiffResult, out_path: str) -> str:
                      f"extra(blue) {diff.extra_area_px2:.0f}px^2  "
                      f"tol={diff.tolerance_px:.1f}px",
                 (12, 34), 0.6, (255, 255, 255), 2)
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    imwrite_unicode(out_path, vis)
+    return out_path
+
+
+def _deviation_colorbar(vmax: float, tol: float, height: int) -> np.ndarray:
+    """熱圖右側的色階尺，把顏色對應回實際的 px 深度 (否則顏色只是好看)。"""
+    strip = np.full((height, 118, 3), 25, np.uint8)
+    y0, y1 = 34, height - 22
+    if y1 - y0 < 20:
+        return strip
+
+    ramp = np.linspace(255, 0, y1 - y0).astype(np.uint8).reshape(-1, 1)
+    strip[y0:y1, 12:36] = cv2.applyColorMap(np.repeat(ramp, 24, axis=1),
+                                             cv2.COLORMAP_TURBO)
+    cv2.rectangle(strip, (12, y0), (35, y1 - 1), (90, 90, 90), 1)
+    cv2.putText(strip, "depth px", (10, 22), cv2.FONT_HERSHEY_SIMPLEX,
+                0.38, (235, 235, 235), 1, cv2.LINE_AA)
+
+    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+        yy = int(round(y1 - frac * (y1 - y0)))
+        cv2.line(strip, (36, yy), (42, yy), (200, 200, 200), 1)
+        cv2.putText(strip, f"{frac * vmax:.1f}", (46, yy + 4),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.34, (215, 215, 215), 1, cv2.LINE_AA)
+
+    # 容差線: 這條線以上的顏色才「深過對位誤差」，是判讀熱圖最重要的參考
+    if 0.0 < tol < vmax:
+        yy = int(round(y1 - (tol / vmax) * (y1 - y0)))
+        cv2.line(strip, (6, yy), (40, yy), (255, 255, 255), 2)
+        cv2.putText(strip, "tol", (46, yy - 5), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.36, (255, 255, 255), 1, cv2.LINE_AA)
+    return strip
+
+
+def _heatmap_header(width: int, text: str, height: int = 34) -> np.ndarray:
+    """熱圖上方的說明列。字太長就自動縮小，不要讓它被畫布邊緣切掉。"""
+    band = np.full((height, width, 3), 15, np.uint8)
+    scale = 0.5
+    (tw, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+    if tw > width - 20:
+        scale = max(0.28, scale * (width - 20) / float(tw))
+    cv2.putText(band, text, (10, height - 12), cv2.FONT_HERSHEY_SIMPLEX,
+                scale, (255, 255, 255), 1, cv2.LINE_AA)
+    return band
+
+
+def build_deviation_heatmap(diff: MaskDiffResult, vmax: float = None,
+                             annotate: bool = True) -> np.ndarray:
+    """
+    邊界偏差熱圖 —— 不做任何二值判定，直接把「缺料有多深」畫成連續色階。
+
+    相減圖 (save_diff_debug_image) 是二值的: 一塊差異不是缺陷就是雜訊。
+    被 tolerance / min_thickness_k / restrict_to_roi 三道門檻篩掉的東西
+    在那張圖上完全看不到 (missing_mask 甚至會被清成全黑)，人也就無從判斷
+    門檻到底調得對不對 —— 「明明肉眼看得到卻回報 OK」就是這樣來的。
+
+    熱圖不篩任何東西:
+
+        每個「標準品有、樣品沒有」的像素，值 = 離最近的樣品材料多遠 (px)
+                                            = 這個位置被啃掉多深
+
+    顏色用 TURBO (深藍 0 -> 綠 -> 黃 -> 紅 最深)。白色等高線畫在
+    「深度 = 對位容差」的位置: 線包起來的區域深過對位誤差，是真的少料;
+    線外的薄邊與「邊界錯開一點」在幾何上無從區分。
+
+    annotate=True 會把每一塊差異都框出來並標上最大深度與判定結果
+    (DEFECT / BORDERLINE / OUT-OF-ROI)，包含那些不列入 verdict 的，
+    所以可以直接看出是哪一道門檻擋掉了你想抓的缺陷。
+    """
+    g = diff.golden_mask > 0
+    s = diff.sample_mask_aligned > 0
+    tol = float(diff.tolerance_px)
+    pad = int(diff.pad)
+
+    # 缺料深度場: 到最近「樣品材料」的距離，只在標準品輪廓內部有意義
+    depth = cv2.distanceTransform((~s).astype(np.uint8), cv2.DIST_L2, 5)
+    depth = np.where(g, depth, 0.0).astype(np.float32)
+
+    if vmax is None:
+        vmax = max(float(depth.max()), 2.0 * tol, 1.0)
+
+    norm = np.clip(depth / vmax, 0.0, 1.0)
+    heat = cv2.applyColorMap((norm * 255.0).astype(np.uint8), cv2.COLORMAP_TURBO)
+
+    # 刀片以外塗深灰: 背景的深度也是 0，不塗掉會跟「刀片內部完全對上」同色
+    heat[~g] = (45, 45, 45)
+
+    # 標準品外緣 + 容差等高線
+    cnts, _ = cv2.findContours(g.astype(np.uint8), cv2.RETR_EXTERNAL,
+                                cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(heat, cnts, -1, (185, 185, 185), 1)
+    if tol > 0:
+        iso, _ = cv2.findContours((depth >= tol).astype(np.uint8),
+                                   cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(heat, iso, -1, (255, 255, 255), 1)
+
+    # 多料區只描邊，不進色階 —— 它跟「缺料深度」不是同一個量，混在一起會誤導
+    ext = (s & ~g).astype(np.uint8)
+    if ext.any():
+        ec, _ = cv2.findContours(ext, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(heat, ec, -1, (255, 170, 0), 1)
+
+    # ROI 弧線 (洋紅): 只有這一段刃口上的缺陷會列入 verdict。
+    # 畫出來才看得出「判 OK」是因為真的沒缺陷，還是因為範圍框錯了。
+    if diff.roi_arc is not None and len(diff.roi_arc) >= 2:
+        cv2.polylines(heat, [np.asarray(diff.roi_arc).round().astype(np.int32)],
+                       False, (255, 0, 255), 2, cv2.LINE_AA)
+
+    n_def = n_border = n_out = 0
+    if annotate:
+        order = [b for b in diff.blobs if b.kind == "missing"]
+        order.sort(key=lambda b: -b.area_px2)
+        for i, b in enumerate(order, 1):
+            x, y, w, h = (int(v) for v in b.bbox)
+            # 只量這一塊自己的深度，不含 bbox 內剛好路過的鄰居
+            dmax = 0.0
+            if len(b.contour) >= 3:
+                m = np.zeros(depth.shape, np.uint8)
+                cv2.drawContours(m, [(b.contour + [pad, pad]).round().astype(np.int32)],
+                                  -1, 255, cv2.FILLED)
+                if (m > 0).any():
+                    dmax = float(depth[m > 0].max())
+            if dmax <= 0.0:
+                dmax = float(b.max_thickness_px)
+
+            if b.out_of_scope:
+                tag, col = "OUT-OF-ROI", (80, 170, 255)
+                n_out += 1
+            elif b.borderline:
+                tag, col = "BORDERLINE", (0, 235, 235)
+                n_border += 1
+            else:
+                tag, col = "DEFECT", (60, 60, 255)
+                n_def += 1
+
+            cv2.rectangle(heat, (x - 2, y - 2), (x + w + 2, y + h + 2), col, 1)
+            label = f"#{i} {dmax:.1f}px {tag}"
+            (tw, _), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+            # 標籤靠邊時往回收，否則會被畫布切一半、看不出是哪個 tag
+            lx = int(np.clip(x - 2, 8, max(8, heat.shape[1] - tw - 10)))
+            ly = y - 8 if y > 26 else min(y + h + 20, heat.shape[0] - 6)
+            _draw_label(heat, label, (lx, ly), 0.42, col, 1)
+
+    vis = cv2.hconcat([heat, _deviation_colorbar(vmax, tol, heat.shape[0])])
+    scope = "  magenta=ROI (only defects here count)" if diff.roi_arc is not None else ""
+    header = _heatmap_header(
+        vis.shape[1],
+        f"deviation heatmap   tol={tol:.2f}px   max={float(depth.max()):.1f}px   "
+        f"defect={n_def}  borderline={n_border}  out-of-roi={n_out}{scope}")
+    return cv2.vconcat([header, vis])
+
+
+def save_deviation_heatmap(diff: MaskDiffResult, out_path: str,
+                            vmax: float = None) -> str:
+    """把偏差熱圖存檔 (見 build_deviation_heatmap)。"""
+    vis = build_deviation_heatmap(diff, vmax=vmax)
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     imwrite_unicode(out_path, vis)
     return out_path
@@ -2137,11 +2295,12 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
     diff = None
     diff_path = None
     if cfg.mask_diff.enabled:
-        # 遮罩相減不因 ROI 存在而自動限縮偵測範圍。
-        # ROI 只限制輪廓掃描 (上方 detect_defects)，遮罩相減的優勢
-        # 正是能抓到 ROI 以外的缺角/裂痕；若需要限縮請明確設
-        # cfg.mask_diff.restrict_to_roi=True。
+        # 有帶 ROI 進來 (拖曳框選 / 讀取既有 roi.json) 就代表使用者只想看那段刃口，
+        # 範圍外的差異不列入 verdict。被排除的部分仍會完整畫在 heatmap 上並標成
+        # OUT-OF-ROI，不會靜悄悄消失。
         mask_diff_cfg = cfg.mask_diff
+        if roi is not None and not mask_diff_cfg.restrict_to_roi:
+            mask_diff_cfg = _dc_replace(mask_diff_cfg, restrict_to_roi=True)
         diff = detect_defects_by_mask_diff(
             golden, sample, align_matrix, roi=roi, cfg=mask_diff_cfg,
             alignment_residual_px=robust_res)
@@ -2169,9 +2328,13 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     visualize_result(golden, sample, align_matrix, defect, loss,
                       out_path=out_path, title_prefix=title_prefix, diff=diff)
+    heatmap_path = None
     if diff is not None:
         diff_path = os.path.splitext(out_path)[0] + "_diff.png"
         save_diff_debug_image(diff, diff_path)
+        # 熱圖不受任何門檻影響，是「回報 OK 但肉眼有瑕疵」時第一個該看的圖
+        heatmap_path = os.path.splitext(out_path)[0] + "_heatmap.png"
+        save_deviation_heatmap(diff, heatmap_path)
 
     summary = {
         "golden_path": golden_path,
@@ -2213,6 +2376,7 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
                 for j, b in enumerate(diff.missing_blobs, 1)
             ],
             "diff_visualization": diff_path,
+            "heatmap_visualization": heatmap_path,
             "diff_n_borderline": len(diff.borderline_blobs),
             "diff_borderline_area_px2": diff.borderline_area_px2,
             "diff_trusted": diff.trusted,

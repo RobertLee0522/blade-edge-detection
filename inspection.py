@@ -547,13 +547,16 @@ def _run_inspection(profile: GoldenProfile, sample, sample_path: str,
     sample_used, M, p90, mirrored, align_method, align_res = align_to_golden(
         golden, sample, cfg.alignment, method=method, allow_mirror=allow_mirror)
 
-    # ROI 的用途是限制「輪廓掃描 (detect_defects)」的範圍，
-    # 遮罩相減的設計初衷則是「抓到 ROI 以外的缺角/裂痕」——兩者職責不同。
-    # 舊做法: 只要 profile.roi 存在就把遮罩相減也限縮到 ROI 範圍，
-    # 結果 ROI 外的真實缺陷全被標成 out_of_scope 而被丟棄 (見 bug report)。
-    # 新做法: 遮罩相減永遠掃整片刀；若使用者明確需要限縮，
-    # 請在 cfg.mask_diff.restrict_to_roi=True 顯式啟用。
+    # 標準品有設定偵測範圍 (roi.json，例如「只看左側→三角頂→右尖端這一段刃口」)
+    # 就套用限制: 只有這段範圍內的缺角/裂痕列入 verdict。
+    # cfg 可能是共用的 DEFAULT_CONFIG，不能直接改它的 mask_diff，
+    # 否則這個限制會滲漏到其他沒設 ROI 的標準品上。
+    #
+    # 被排除的差異不會消失 —— heatmap.png 一律把它們畫出來並標成 OUT-OF-ROI，
+    # 所以「範圍設錯」跟「真的沒缺陷」在圖上分得出來。
     mask_diff_cfg = cfg.mask_diff
+    if profile.roi is not None and not mask_diff_cfg.restrict_to_roi:
+        mask_diff_cfg = _dc_replace(mask_diff_cfg, restrict_to_roi=True)
 
     diff = core.detect_defects_by_mask_diff(
         golden, sample_used, M, roi=profile.roi, cfg=mask_diff_cfg,
@@ -935,6 +938,12 @@ def save_results(r: InspectionResult, out_root: str = RESULT_ROOT) -> Inspection
 
     files["diff"] = path("diff.png")
     core.save_diff_debug_image(r.diff, files["diff"])
+
+    # 偏差熱圖: 不套用任何門檻，連被判為 borderline / 範圍外的差異都畫出來。
+    # 判定 OK 但肉眼看得到瑕疵時，先看這張圖確認到底是「沒偵測到」
+    # 還是「偵測到了但被門檻擋掉」。
+    files["heatmap"] = path("heatmap.png")
+    core.save_deviation_heatmap(r.diff, files["heatmap"])
 
     files["golden_mask"] = path("mask_golden.png")
     core.imwrite_unicode(files["golden_mask"], r.diff.golden_mask)

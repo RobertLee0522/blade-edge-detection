@@ -75,7 +75,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import List, Optional
 
 import cv2
@@ -86,8 +86,20 @@ import numpy as np
 class EdgeScanConfig:
     # 取樣帶: 從刃口往刀片內部 IN0..IN1 px。IN0 從 2 開始，跳過輪廓本身
     # 那一兩個 px 的分割抖動。IN1 要涵蓋整個刃面又不要深到刀片中央。
+    #
+    # 這兩個值是在「特徵尺寸 272px 的工件」(golden_profiles/default，
+    # 0.25 倍工作解析度) 上校準的。標準品檔各自的解析度不一定相同 ——
+    # 全解析度建檔的工件特徵尺寸可能到 1147px，同樣的 44px 取樣帶只會
+    # 掃到刃面 1/4 的深度，裂紋根本進不了統計。所以預設會依實際工件
+    # 大小自動換算 (見 auto_depth)。
     depth_from_px: int = 2
     depth_to_px: int = 46
+    # 校準時的工件特徵尺寸 = sqrt(遮罩面積)。default 的遮罩 74094px^2 -> 272
+    ref_part_size_px: float = 272.0
+    # True = 依 sqrt(標準品遮罩面積) / ref_part_size_px 自動縮放取樣深度與
+    # 面積下限。關掉的話上面兩個值就照字面使用 (只有在你確定所有標準品檔
+    # 都用同一個工作解析度時才該關)。
+    auto_depth: bool = True
     # 沿弧長的照明壓平尺度。要遠大於缺陷長度，否則缺陷會被自己的平均值抵消掉
     illum_sigma_px: float = 120.0
     # ROI 兩端要丟掉幾個點。端點的法線沒有完整鄰居可算、取樣帶又常常跨出
@@ -293,6 +305,22 @@ def scan_edge(sample_image: np.ndarray, sample_mask: np.ndarray,
     """
     cfg = cfg or EdgeScanConfig()
     ref_mask = golden_mask if golden_mask is not None else sample_mask
+
+    # 取樣深度跟著工件實際大小走 —— 各組標準品檔的工作解析度未必相同，
+    # 用絕對像素會讓高解析度那幾組只掃到刃面很淺的一層 (見 EdgeScanConfig)
+    if cfg.auto_depth:
+        part = float(np.sqrt(max(np.count_nonzero(ref_mask), 1)))
+        k = part / max(cfg.ref_part_size_px, 1e-6)
+        cfg = replace(
+            cfg,
+            depth_from_px=max(1, int(round(cfg.depth_from_px * k))),
+            depth_to_px=max(int(round(cfg.depth_from_px * k)) + 8,
+                            int(round(cfg.depth_to_px * k))),
+            # 展開圖只有深度軸跟著縮放 (弧長軸是等分索引，與解析度無關)，
+            # 所以面積下限是線性而不是平方關係
+            min_area_px2=max(8, int(round(cfg.min_area_px2 * k))),
+            auto_depth=False,
+        )
     normals = arc_normals(arc, ref_mask)
     mx, my = _sample_grid(arc, normals, cfg)
 

@@ -939,6 +939,89 @@ def run_edge_scan(r: InspectionResult, cfg: "edge_scan.EdgeScanConfig" = None):
     return res, img_aligned
 
 
+def _golden_to_original(pts: np.ndarray, r: InspectionResult, orig_shape) -> np.ndarray:
+    """
+    標準品座標 -> 樣品原始照片座標。
+
+    三段換算: 反轉對齊矩陣回到樣品工作座標 -> 有鏡射就翻回去 ->
+    除以工作解析度倍率放回全解析度。倍率不從參數拿而是用影像寬度反推，
+    因為 CLI 與 GUI 兩條路徑用的縮放倍率不同 (見 gui._run_worker)。
+    """
+    pts = np.asarray(pts, np.float64).reshape(-1, 2)
+    work = core.transform_points(pts, core.invert_affine(r.align_matrix))
+    wm = r.sample_used.image.shape[1]
+    if r.mirrored:
+        work[:, 0] = wm - 1 - work[:, 0]
+    scale = wm / float(orig_shape[1])
+    return work / max(scale, 1e-9)
+
+
+def render_edge_defects_on_photo(r: InspectionResult, scan, max_dim: int = 900,
+                                  inset_px: int = 430, half_win: int = 240):
+    """
+    把刃口異常框在「樣品的原始照片」上，右邊附全解析度特寫。
+
+    為什麼一定要有特寫: 裂紋的對比極低 (實測峰值只比正常刃口暗 38 L)，
+    在縮到 900px 的全景圖上肉眼根本看不到，只框一個紅框等於沒框。
+    特寫直接從全解析度原圖裁，不經過任何縮放，才看得到裂紋本身。
+    """
+    from sam2_segment import load_image_bgr
+
+    orig = load_image_bgr(r.sample_path)
+    oh, ow = orig.shape[:2]
+
+    main = orig.copy()
+    arc_o = _golden_to_original(scan.arc_xy, r, orig.shape)
+    cv2.polylines(main, [arc_o.round().astype(np.int32)], False, (255, 0, 255), 3,
+                   cv2.LINE_AA)
+
+    insets = []
+    for i, a in enumerate(scan.anomalies, 1):
+        cx, cy = _golden_to_original([a.centroid_xy], r, orig.shape)[0]
+        # 全景圖上的框: 畫得夠大才看得到位置 (框裡的東西本來就看不清)
+        rad = max(int(half_win * 0.55), 40)
+        cv2.rectangle(main, (int(cx - rad), int(cy - rad)), (int(cx + rad), int(cy + rad)),
+                       (0, 0, 255), 4)
+        core._draw_label(main, f"E{i}", (int(cx + rad) + 10, int(cy)), 1.6, (0, 0, 255), 4)
+
+        x0 = int(np.clip(cx - half_win, 0, max(ow - 2 * half_win, 0)))
+        y0 = int(np.clip(cy - half_win, 0, max(oh - 2 * half_win, 0)))
+        crop = orig[y0:y0 + 2 * half_win, x0:x0 + 2 * half_win].copy()
+        if crop.size == 0:
+            continue
+        if len(a.contour) >= 3:
+            c = _golden_to_original(a.contour, r, orig.shape) - [x0, y0]
+            cv2.polylines(crop, [c.round().astype(np.int32)], True, (0, 0, 255), 2,
+                           cv2.LINE_AA)
+            # 貼著裂紋的紅框太細看不出來，外面再套一個留邊的方框指引視線
+            bx, by, bw, bh = cv2.boundingRect(c.round().astype(np.int32))
+            pad_ = 18
+            cv2.rectangle(crop, (bx - pad_, by - pad_), (bx + bw + pad_, by + bh + pad_),
+                           (0, 220, 255), 2)
+        crop = cv2.resize(crop, (inset_px, inset_px), interpolation=cv2.INTER_CUBIC)
+        core._draw_label(crop, f"E{i}  {a.peak_darkness:.0f}L ({a.peak_k:.1f}x)",
+                          (8, 24), 0.55, (0, 0, 255), 2)
+        insets.append(crop)
+
+    s = min(1.0, max_dim / float(max(oh, ow)))
+    main = cv2.resize(main, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+    if not insets:
+        return main
+
+    col = cv2.vconcat(insets) if len(insets) > 1 else insets[0]
+    ph = main.shape[0]
+    if col.shape[0] < ph:
+        # 特寫比全景短就上下均分留白，看起來才像刻意排版而不是缺一塊
+        gap = ph - col.shape[0]
+        top = np.full((gap // 2, col.shape[1], 3), 25, np.uint8)
+        bot = np.full((gap - gap // 2, col.shape[1], 3), 25, np.uint8)
+        col = cv2.vconcat([top, col, bot])
+    elif col.shape[0] > ph:
+        main = cv2.vconcat([main, np.full((col.shape[0] - ph, main.shape[1], 3), 25,
+                                           np.uint8)])
+    return cv2.hconcat([main, np.full((main.shape[0], 6, 3), 255, np.uint8), col])
+
+
 def save_results(r: InspectionResult, out_root: str = RESULT_ROOT) -> InspectionResult:
     """以樣品影像檔名為資料夾與檔名，把所有資訊存下來。"""
     stem = r.sample_stem
@@ -984,6 +1067,11 @@ def save_results(r: InspectionResult, out_root: str = RESULT_ROOT) -> Inspection
             files["edge_scan_on_image"] = path("edgescan_on_image.png")
             core.imwrite_unicode(files["edge_scan_on_image"],
                                   edge_scan.draw_on_image(img_aligned, scan))
+            # 框在原始照片上 + 全解析度特寫 (裂紋在縮圖上看不見，一定要特寫)
+            if scan.anomalies:
+                files["edge_defects"] = path("edge_defects.png")
+                core.imwrite_unicode(files["edge_defects"],
+                                      render_edge_defects_on_photo(r, scan))
     except Exception as e:
         print(f"[EdgeScan] 刃口掃描失敗 (不影響其他結果): {e}")
 

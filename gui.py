@@ -47,6 +47,7 @@ DONE, TODO = "✔", "○"
 
 # 結果檢視: (按鈕文字, summary/files 的 key)
 VIEW_CHOICES = [
+    ("裂紋框選", "edge_defects"),
     ("疊圖", "visualization"),
     ("相減", "diff"),
     ("偏差熱圖", "heatmap"),
@@ -54,10 +55,11 @@ VIEW_CHOICES = [
 ]
 
 VIEW_HINTS = {
+    "edge_defects": "刃口裂紋框在原始照片上，右側是全解析度特寫 (裂紋在縮圖上看不見)",
     "visualization": "缺陷圈在原始照片上",
     "diff": "白=兩者都有料　紅=缺料　藍=多料　灰=容差內忽略",
     "heatmap": "缺料深度色階，不套門檻。洋紅=ROI，標籤含被排除的原因",
-    "edge_scan": "沿 ROI 展開的刃口帶，抓輪廓沒變的裂痕/崩損 (自動門檻不可靠，請目視)",
+    "edge_scan": "沿 ROI 展開的刃口帶，抓輪廓沒變的裂痕/崩損",
 }
 
 
@@ -1122,10 +1124,13 @@ class BladeInspectorGUI(tk.Tk):
         # 其餘來自 save_results；存檔失敗時就只剩疊圖，對應的按鈕會停用。
         files = summary.get("result_files", {}) or {}
         self.result_views = {"visualization": summary.get("visualization")}
-        for key in ("diff", "heatmap", "edge_scan"):
+        for key in ("diff", "heatmap", "edge_scan", "edge_defects"):
             if files.get(key) and os.path.exists(files[key]):
                 self.result_views[key] = files[key]
-        if self.view_var.get() not in self.result_views:
+        # 有抓到刃口裂紋就預設顯示它 —— 那是這次比對最該先看到的東西
+        if "edge_defects" in self.result_views:
+            self.view_var.set("edge_defects")
+        elif self.view_var.get() not in self.result_views:
             self.view_var.set("visualization")
         self._on_view_change()
 

@@ -32,34 +32,39 @@
 (實測未排除時標準品的「正常起伏」被灌到 41 L，門檻高到什麼都測不到)。
 
 
-現況與限制 —— 請先讀這段
-------------------------
-**這個模組目前是「給人看的輔助圖」，不是可靠的自動判定器。**
+現況 —— 請先讀這段
+------------------
+在 S__119955465_0 (標準品) vs S__119775292_0 (缺陷品) 這組上可以正確
+抓到使用者指認的那道刃口裂紋:
 
-展開圖本身很有用: 在 S__119775292_0.jpg 上，樣品那條帶在弧長 ~420-520
-的位置有一塊肉眼一望即知的暗色崩損，標準品那條則乾淨均勻 —— 人看一秒就
-分得出來，這正是遮罩相減完全看不到的東西。
+    偵測到 1 塊: 弧 486-498、深 2-7px、面積 51px^2、峰值 38.1 L (2.4x)
+    標準品自比: 0 個誤報
 
-但自動門檻目前分不開。實測 (S__119955465_0 為標準品):
+那個位置換算回原始照片是 (1239, 492)，與使用者另外拍的裂紋放大圖
+(test_data/defeact0.jpg) 是同一處。這是遮罩相減完全看不到的缺陷 ——
+該處的外形輪廓與標準品幾乎完全吻合。
 
-    暗度統計          標準品max   樣品max   分離倍率
-    原始              45.9 L      59.2 L    1.29x
-    預平滑 2px        28.6 L      36.0 L    1.26x
-    預平滑 5px        24.1 L      25.8 L    1.07x
+一開始這個做法是失敗的 (只抓到右尖端的假影、漏掉真裂紋)，靠三件事修好，
+每一件都是必要的:
 
-原因是標準品自己的刃口就有 40+ L 的暗特徵 (刃面倒角陰影、陶瓷表面紋理)，
-跟缺陷的暗度同一個量級。門檻拉到 45.9 L 才能讓標準品零誤報，但那時樣品
-只剩 13 px 超標，低於任何合理的面積下限 —— 等於什麼都測不到。
+  1. **丟掉 ROI 兩端** (arc_margin_px)。端點的法線算不準、取樣帶又會壓到
+     治具，實測右尖端旁的金屬治具造成 31.2 的假峰值，僅次於真缺陷的 38.0。
+  2. **沿弧長方向的形態學閉運算** (streak_close_px) 壓掉輪廓重取樣造成的
+     1-2px 垂直細紋。細紋原本強度蓋過真缺陷。注意不能用高斯模糊代替 ——
+     那會同時削弱缺陷，實測分離倍率反而從 1.29 掉到 1.07。
+  3. **依峰值暗度而非面積排序**。治具假影的面積常比真裂紋大 (70 vs 60 px^2)
+     但暗度低得多 (1.3x vs 2.4x)，用面積排會把假影排到第一個。
 
-以目前的預設值實跑 S__119775292_0.jpg 的結果是**抓錯地方**:
 
-    偵測到 1 塊: 弧 794-829、深 36-46px、峰值 73.2 L (2.2x)
+限制
+----
+**門檻是在單一組樣本上校準的**，還沒有在更多刀片上驗證過。threshold_k
+現在是 1.5 x 標準品最暗的正常特徵，這個值剛好能把真裂紋 (2.4x) 留下、
+把治具假影 (1.3x) 濾掉 —— 兩者之間的裕度並不大。換一批照片
+(不同光線、不同治具、不同刀型) 之前，請先用已知good/NG的樣本確認一次。
 
-那個位置在 ROI 的最尾端 (右尖端附近)，是取樣不穩造成的誤報; 而弧長
-~420-520 那塊肉眼一望即知的暗損反而低於門檻沒被抓到。展開圖上還看得到
-滿版的 1px 垂直細紋 (弧線重取樣的抖動)，它們的強度壓過真正的缺陷 ——
-這是下一步要先解決的問題，預平滑會連缺陷一起削弱 (實測分離倍率從
-1.29 掉到 1.07)，所以得換方向性/紋理類的特徵，不能只靠模糊。
+判 OK 時不要直接相信「沒有缺陷」: 先看 edgescan.png 的展開圖，
+真缺陷在那張圖上肉眼很明顯，比任何門檻都可靠。
 
 要讓它變成真正的偵測器，需要的是比「暗度」更有辨識力的特徵，例如:
   * 方向性 —— 裂痕是細長的線狀結構，倒角陰影是沿弧長連續的帶狀
@@ -84,18 +89,28 @@ class EdgeScanConfig:
     depth_from_px: int = 2
     depth_to_px: int = 46
     # 沿弧長的照明壓平尺度。要遠大於缺陷長度，否則缺陷會被自己的平均值抵消掉
-    illum_sigma_px: float = 60.0
+    illum_sigma_px: float = 120.0
+    # ROI 兩端要丟掉幾個點。端點的法線沒有完整鄰居可算、取樣帶又常常跨出
+    # 物體或壓到治具，實測兩端是最大的誤報來源 (右尖端旁的金屬治具在
+    # 弧 800-850 造成 31.2 的假峰值，僅次於真缺陷的 38.0)。
+    arc_margin_px: int = 40
+    # 沿弧長方向的細紋抑制。輪廓重取樣會在展開圖上留下 1-2px 寬的垂直
+    # 條紋，強度足以蓋過真缺陷。用「沿弧長的形態學閉運算」壓掉:
+    # 細紋在弧長方向只有 1-2px 會被填平，缺陷有上百 px 不受影響。
+    # 注意不能改用高斯模糊 —— 那會同時削弱缺陷 (實測分離倍率反而更差)。
+    streak_close_px: int = 9
     # 判定門檻 = threshold_k x (標準品刃口最暗的正常特徵)。
     # 標準品依定義是無缺陷的，所以「比標準品最暗處還暗」才有資格算異常。
-    # 1.2 是為了留一點裕度，不要被單一雜點觸發。
-    # 注意: 見模組開頭「現況與限制」—— 這個門檻在實測樣品上會漏抓，
-    # 目前請以 render_edge_scan() 的圖為準，不要單靠這個數字判定。
-    threshold_k: float = 1.2
+    # 1.5 這個值把真裂紋 (實測 2.4x) 留下、治具假影 (1.3x) 濾掉，
+    # 但兩者的裕度不大且只在單一組樣本上校準過 —— 見模組開頭「限制」。
+    threshold_k: float = 1.5
     # 門檻的絕對下限 (L 通道刻度)。標準品拍得極乾淨時統計量會退化到 0，
     # 沒有下限的話門檻變成 0，整條帶都會變成缺陷
     min_threshold_L: float = 10.0
-    # 面積下限，濾掉單點雜訊 (單位: 展開圖上的 px^2)
-    min_area_px2: int = 80
+    # 面積下限，濾掉單點雜訊 (單位: 展開圖上的 px^2)。
+    # 實測真缺陷在展開圖上只有 ~60px^2 (刃口崩損通常又細又長)，
+    # 設 80 會直接把它濾掉，所以放寬到 40。
+    min_area_px2: int = 40
     # 相鄰異常區在弧長方向靠這麼近就併成同一塊 (裂痕常常斷斷續續)
     merge_gap_px: int = 12
 
@@ -191,6 +206,10 @@ def _darkness_field(band: np.ndarray, valid: np.ndarray,
       2. 減掉同深度的沿弧長中位數 —— 刃口本身的陰影梯度 (每片都有) 進基準
     """
     L = cv2.cvtColor(band, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32)
+    if cfg.streak_close_px > 1:
+        # 沿弧長閉運算: 填掉重取樣造成的 1-2px 垂直細紋，不動上百 px 的缺陷
+        L = cv2.morphologyEx(L, cv2.MORPH_CLOSE, cv2.getStructuringElement(
+            cv2.MORPH_RECT, (1, cfg.streak_close_px)))
     flat = L - _masked_blur_along_arc(L, valid, cfg.illum_sigma_px)
 
     # 同深度 (同一 column) 的中位數當基準，只統計有效區
@@ -225,7 +244,8 @@ def _merge_and_extract(hot: np.ndarray, dark: np.ndarray, arc: np.ndarray,
     if cfg.merge_gap_px > 0:
         k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 2 * cfg.merge_gap_px + 1))
         hot = cv2.morphologyEx(hot, cv2.MORPH_CLOSE, k)
-    hot = cv2.morphologyEx(hot, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    # 這裡刻意不做開運算: 刃口崩損又細又長，3x3 開運算會把它削掉一半
+    # (實測 141px -> 76px)，濾雜訊交給下面的面積門檻就夠了。
 
     n_lab, lab, st, cen = cv2.connectedComponentsWithStats(hot, 8)
     d0 = cfg.depth_from_px
@@ -253,7 +273,9 @@ def _merge_and_extract(hot: np.ndarray, dark: np.ndarray, arc: np.ndarray,
             area_px2=area, peak_darkness=peak, peak_k=0.0,
             centroid_xy=(cx, cy), contour=hull.reshape(-1, 2).astype(np.float64),
         ))
-    out.sort(key=lambda a: -a.area_px2)
+    # 依嚴重度 (峰值暗度) 排序，不是面積 —— 治具假影常常面積比真缺陷大，
+    # 但暗得沒那麼明顯，用面積排會把假影排到第一個。
+    out.sort(key=lambda a: -a.peak_darkness)
     return out
 
 
@@ -280,6 +302,13 @@ def scan_edge(sample_image: np.ndarray, sample_mask: np.ndarray,
     valid = unroll(sample_mask, mx, my) > 127
     if golden_mask is not None:
         valid &= unroll(golden_mask, mx, my) > 127
+    # 邊界那一圈的取樣有一半落在物體外，本來就不可信
+    valid = cv2.erode(valid.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    # ROI 兩端丟掉 —— 見 EdgeScanConfig.arc_margin_px
+    m = int(cfg.arc_margin_px)
+    if m > 0 and 2 * m < valid.shape[0]:
+        valid[:m] = False
+        valid[-m:] = False
 
     dark_s = _darkness_field(band_s, valid, cfg)
 

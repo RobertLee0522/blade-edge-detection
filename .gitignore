@@ -51,3 +51,8 @@ checkpoints/
 *.gif
 *.heic
 *.webp
+
+# ---- 簡報/文件檔 (由專案結果產生的說明文件，不進版控) ----
+*.pptx
+*.docx
+~$*

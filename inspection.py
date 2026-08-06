@@ -924,6 +924,17 @@ def build_report_text(r: InspectionResult) -> str:
               f"最長 {b.length_px:.0f} px")
         A("")
 
+    if d.no_evidence_blobs:
+        A(f"[沒有影像證據]  {len(d.no_evidence_blobs)} 塊 "
+          f"共 {d.no_evidence_area_px2:.0f} px^2 —— 已排除，不算缺陷")
+        A(f"  這幾塊是「四周都被樣品材料包起來」的孔洞，但照片上該處並不比周圍暗。")
+        A(f"  真的裂痕/孔洞會有陰影，分割雜訊造成的假洞則落在亮度均勻的表面上。")
+        for b in d.no_evidence_blobs:
+            A(f"    - 面積 {b.area_px2:7.0f} px^2  最粗 {b.max_thickness_px:5.2f} px  "
+              f"最長 {b.length_px:.0f} px  "
+              f"暗度差 {b.evidence_contrast:+.1f}L (需要 {b.evidence_needed:.1f}L)")
+        A("")
+
     if d.out_of_scope_blobs:
         A(f"[偵測範圍外]  {len(d.out_of_scope_blobs)} 塊 "
           f"共 {d.out_of_scope_area_px2:.0f} px^2 —— 已排除，不算缺陷")
@@ -1011,6 +1022,15 @@ def build_report_dict(r: InspectionResult) -> dict:
             "area_px2": d.borderline_area_px2,
             "items": [{"area_px2": b.area_px2, "max_width_px": round(b.max_thickness_px, 2),
                        "length_px": b.length_px} for b in d.borderline_blobs],
+        },
+        "no_evidence": {
+            "count": len(d.no_evidence_blobs),
+            "area_px2": d.no_evidence_area_px2,
+            "items": [{"area_px2": b.area_px2, "max_width_px": round(b.max_thickness_px, 2),
+                       "length_px": b.length_px,
+                       "contrast_L": round(b.evidence_contrast, 2),
+                       "contrast_needed_L": round(b.evidence_needed, 2)}
+                      for b in d.no_evidence_blobs],
         },
         "out_of_scope": {
             "count": len(d.out_of_scope_blobs),

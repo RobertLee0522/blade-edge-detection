@@ -135,6 +135,25 @@ class MaskDiffConfig:
     # 2.5 → 2.0: 實測薄片缺角 (最粗 8.79px，容差 ~3.75px) 在 2.5 倍率下
     # 仍被歸為 borderline；2.0 提供足夠的抗雜訊能力，同時能偵測到此類缺陷。
     min_thickness_k: float = 2.0
+
+    # --- 封閉孔洞的影像證據 ---
+    # 「樣品遮罩內部有個洞」不等於「這裡真的缺料」。實測同一片工件的兩張照片，
+    # SAM2 在其中一張產生了 73 個假孔洞 (共 924 px^2)、另一張 0 個 —— 去原圖看
+    # 那些位置是乾淨的陶瓷面。它們厚度達 2.4 倍容差，min_thickness_k 攔不住
+    # (那道門檻擋的是「太薄」，而真裂痕正好又薄又長，方向相反)。
+    #
+    # 真正的分界是影像: 真的裂痕/孔洞在照片上是暗的 (縫隙會產生陰影)，分割雜訊
+    # 造成的假洞則落在亮度均勻的表面上、跟周圍沒有兩樣。所以「四周都被樣品材料
+    # 包起來」的差異區塊要再問一次影像: 這裡真的比周圍暗嗎? 不夠暗就不算缺陷。
+    #
+    # 只用在封閉區塊: 缺角缺的是輪廓，缺掉的地方露出來的是背景 (治具/牆)，
+    # 亮度可能比工件亮也可能比它暗，拿明暗判斷沒有意義。
+    require_hole_image_evidence: bool = True
+    hole_evidence_gap_px: float = 2.0        # 洞與比較環之間的緩衝 (避開邊界過渡帶)
+    hole_evidence_ring_px: float = 6.0       # 比較環的寬度
+    hole_evidence_min_contrast: float = 6.0  # 亮度差的絕對下限 (0-255 灰階)
+    hole_evidence_k: float = 2.0             # 亮度差至少要是環帶標準差的幾倍
+
     # 只回報缺料(missing)還是連多料(extra)一起回報
     report_extra: bool = True
 
@@ -1226,6 +1245,10 @@ class DiffBlob:
     contour: np.ndarray        # 區塊外框，標準品原始座標系
     borderline: bool = False   # 最粗處仍在容差等級 -> 疑似對位誤差，不計入缺陷
     out_of_scope: bool = False # cfg.restrict_to_roi=True 時，在 ROI 外 -> 不計入缺陷
+    no_evidence: bool = False  # 封閉孔洞，但影像上不比周圍暗 -> 疑似分割雜訊，不計入缺陷
+    enclosed: bool = False     # 四周都被樣品材料包起來 (沒有連通到外部背景)
+    evidence_contrast: float = 0.0   # 周圍亮度 - 洞內亮度 (正值 = 洞比較暗)
+    evidence_needed: float = 0.0     # 這一塊要通過所需的亮度差
 
 
 @dataclass
@@ -1245,15 +1268,27 @@ class MaskDiffResult:
 
     @property
     def missing_blobs(self) -> List["DiffBlob"]:
-        """真正認定為缺陷的缺料區塊 (已排除 borderline 與範圍外)。"""
+        """真正認定為缺陷的缺料區塊 (已排除 borderline / 範圍外 / 無影像證據)。"""
         return [b for b in self.blobs
-                if b.kind == "missing" and not b.borderline and not b.out_of_scope]
+                if b.kind == "missing" and not b.borderline
+                and not b.out_of_scope and not b.no_evidence]
 
     @property
     def borderline_blobs(self) -> List["DiffBlob"]:
         """疑似對位誤差的薄片: 有差異但薄到與錯位無法區分，單獨列出供人判斷。"""
         return [b for b in self.blobs
                 if b.kind == "missing" and b.borderline and not b.out_of_scope]
+
+    @property
+    def no_evidence_blobs(self) -> List["DiffBlob"]:
+        """封閉孔洞但影像上不比周圍暗: 疑似分割雜訊，單獨列出供人判斷。"""
+        return [b for b in self.blobs
+                if b.kind == "missing" and b.no_evidence
+                and not b.out_of_scope and not b.borderline]
+
+    @property
+    def no_evidence_area_px2(self) -> float:
+        return float(sum(b.area_px2 for b in self.no_evidence_blobs))
 
     @property
     def borderline_area_px2(self) -> float:
@@ -1313,6 +1348,70 @@ def _keep_components_with_seed(full: np.ndarray, seed: np.ndarray,
         out[comp] = 255
         kept.append((i, stats[i], centroids[i], comp))
     return out, kept
+
+
+def _aligned_sample_gray(sample, align_matrix: np.ndarray, shape, pad: int):
+    """把樣品的灰階影像用同一個轉換搬到補邊後的標準品座標系 (拿不到就回 None)。"""
+    gray = getattr(sample, "gray", None)
+    if gray is None:
+        img = getattr(sample, "image", None)
+        if img is None:
+            return None
+        gray = cv2.cvtColor(np.asarray(img), cv2.COLOR_BGR2GRAY)
+    H, W = shape
+    T = np.array([[1.0, 0.0, pad], [0.0, 1.0, pad]])
+    M = compose_affine(T, align_matrix)
+    return cv2.warpAffine(np.asarray(gray), to_2x3(M), (W, H),
+                           flags=cv2.INTER_LINEAR, borderValue=0)
+
+
+def _hole_image_evidence(gray: np.ndarray, comp: np.ndarray,
+                          material: np.ndarray, cfg: "MaskDiffConfig"):
+    """
+    問影像: 這個封閉孔洞真的比周圍暗嗎?
+
+    把洞往外推 gap 當緩衝 (避開分割邊界的過渡帶)，再往外推 ring 取一圈比較環，
+    環只取「樣品確實有材料」的地方，然後比較環與洞內的平均亮度。
+
+    回傳 (夠暗嗎, 亮度差, 需要的亮度差)。亮度差 = 環平均 - 洞內平均，正值代表
+    洞比周圍暗。門檻同時看絕對值與環帶自身的標準差 —— 表面紋理越雜，要求越高。
+
+    **拿不到影像或環帶取樣不足時回傳 True (視為有證據)**: 沒有東西可看的時候
+    寧可保留這個缺陷讓人去確認，也不要靜靜地把它吃掉。
+    """
+    if gray is None:
+        return True, 0.0, 0.0
+
+    ys, xs = np.nonzero(comp)
+    if len(ys) < 4:
+        return True, 0.0, 0.0
+
+    gap = max(1, int(round(cfg.hole_evidence_gap_px)))
+    out = gap + max(1, int(round(cfg.hole_evidence_ring_px)))
+    m = out + 2
+    y0, y1 = max(0, int(ys.min()) - m), min(comp.shape[0], int(ys.max()) + m + 1)
+    x0, x1 = max(0, int(xs.min()) - m), min(comp.shape[1], int(xs.max()) + m + 1)
+
+    sub = comp[y0:y1, x0:x1].astype(np.uint8)
+    g = gray[y0:y1, x0:x1]
+    mat = material[y0:y1, x0:x1] > 0
+
+    def _disk(r):
+        return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+
+    inner = cv2.dilate(sub, _disk(gap)) > 0
+    outer = cv2.dilate(sub, _disk(out)) > 0
+    ring = outer & ~inner & mat
+    inside = sub > 0
+
+    if int(ring.sum()) < 12:
+        return True, 0.0, 0.0
+
+    ring_vals = g[ring].astype(np.float64)
+    contrast = float(ring_vals.mean() - float(g[inside].astype(np.float64).mean()))
+    needed = max(float(cfg.hole_evidence_min_contrast),
+                 float(cfg.hole_evidence_k) * float(ring_vals.std()))
+    return bool(contrast >= needed), contrast, needed
 
 
 def _aligned_mask_pair(golden, sample, align_matrix: np.ndarray, pad: int = 64,
@@ -1426,6 +1525,20 @@ def detect_defects_by_mask_diff(golden, sample, align_matrix: np.ndarray,
     else:
         extra, extra_kept = np.zeros_like(extra_full), []
 
+    # 樣品的外部背景 (從畫布四周淹進來)。四周碰不到它的差異區塊 = 被樣品材料
+    # 整個包起來的封閉孔洞 —— 這種才適合用「影像上是不是比較暗」來查證。
+    # 用連通性判定而不是「離標準品外緣多近」: 實測有個封閉孔洞剛好落在外緣
+    # 4px 內，被歸類成缺角，於是逃過了孔洞該有的檢查。
+    s_bg = (s == 0).astype(np.uint8)
+    n_bg, bg_lab = cv2.connectedComponents(s_bg, 8)
+    border_ids = set(np.unique(np.concatenate([
+        bg_lab[0, :], bg_lab[-1, :], bg_lab[:, 0], bg_lab[:, -1]])).tolist()) - {0}
+    exterior = np.isin(bg_lab, list(border_ids)) if border_ids else np.zeros_like(s, bool)
+    exterior_dil = cv2.dilate(exterior.astype(np.uint8),
+                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))) > 0
+
+    sample_gray = _aligned_sample_gray(sample, align_matrix, g.shape, pad)
+
     # 標準品外緣 (用來分辨「缺角」與「內部裂痕/孔洞」)
     edge = _boundary(g)
     et = max(1, int(round(cfg.edge_touch_px)))
@@ -1481,8 +1594,18 @@ def detect_defects_by_mask_diff(golden, sample, align_matrix: np.ndarray,
             in_roi = _blob_in_roi(cen[0], cen[1], x, y, w, h)
             out_of_scope = bool(cfg.restrict_to_roi and arc_pts_padded is not None and not in_roi)
 
+            # 封閉孔洞 (四周都是樣品材料) 要有影像證據才算缺陷
+            enclosed = bool(kind == "missing" and not exterior_dil[comp].any())
+            no_evidence, contrast, needed = False, 0.0, 0.0
+            if enclosed and cfg.require_hole_image_evidence and not borderline:
+                has_ev, contrast, needed = _hole_image_evidence(
+                    sample_gray, comp, s > 0, cfg)
+                no_evidence = not has_ev
+
             blobs.append(DiffBlob(
                 kind=kind, borderline=borderline, out_of_scope=out_of_scope,
+                no_evidence=no_evidence, enclosed=enclosed,
+                evidence_contrast=float(contrast), evidence_needed=float(needed),
                 category=("chip" if touches else "crack_or_hole") if kind == "missing" else "extra",
                 area_px2=area, bbox=(x, y, w, h),
                 centroid=(float(cen[0]), float(cen[1])),
@@ -1494,11 +1617,14 @@ def detect_defects_by_mask_diff(golden, sample, align_matrix: np.ndarray,
         return blobs
 
     blobs = _build(missing_kept, "missing", missing) + _build(extra_kept, "extra", extra)
-    blobs.sort(key=lambda b: (b.kind != "missing", b.borderline or b.out_of_scope, -b.area_px2))
+    blobs.sort(key=lambda b: (b.kind != "missing",
+                              b.borderline or b.out_of_scope or b.no_evidence,
+                              -b.area_px2))
 
-    # borderline / 範圍外的區塊不算缺陷，也不該塗在 missing/extra 圖層上誤導人
+    # borderline / 範圍外 / 無影像證據的區塊不算缺陷，也不該塗在 missing/extra
+    # 圖層上誤導人
     for b in blobs:
-        if (b.borderline or b.out_of_scope) and len(b.contour) >= 3:
+        if (b.borderline or b.out_of_scope or b.no_evidence) and len(b.contour) >= 3:
             layer = missing if b.kind == "missing" else extra
             cv2.drawContours(layer, [(b.contour + [pad, pad]).round().astype(np.int32)],
                               -1, 0, thickness=cv2.FILLED)
@@ -1642,7 +1768,7 @@ def build_deviation_heatmap(diff: MaskDiffResult, vmax: float = None,
         cv2.polylines(heat, [np.asarray(diff.roi_arc).round().astype(np.int32)],
                        False, (255, 0, 255), 2, cv2.LINE_AA)
 
-    n_def = n_border = n_out = 0
+    n_def = n_border = n_out = n_noev = 0
     if annotate:
         order = [b for b in diff.blobs if b.kind == "missing"]
         order.sort(key=lambda b: -b.area_px2)
@@ -1665,6 +1791,9 @@ def build_deviation_heatmap(diff: MaskDiffResult, vmax: float = None,
             elif b.borderline:
                 tag, col = "BORDERLINE", (0, 235, 235)
                 n_border += 1
+            elif b.no_evidence:
+                tag, col = "NO-EVIDENCE", (170, 170, 170)
+                n_noev += 1
             else:
                 tag, col = "DEFECT", (60, 60, 255)
                 n_def += 1
@@ -1682,7 +1811,8 @@ def build_deviation_heatmap(diff: MaskDiffResult, vmax: float = None,
     header = _heatmap_header(
         vis.shape[1],
         f"deviation heatmap   tol={tol:.2f}px   max={float(depth.max()):.1f}px   "
-        f"defect={n_def}  borderline={n_border}  out-of-roi={n_out}{scope}")
+        f"defect={n_def}  borderline={n_border}  no-evidence={n_noev}  "
+        f"out-of-roi={n_out}{scope}")
     return cv2.vconcat([header, vis])
 
 
@@ -2311,6 +2441,8 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
               f"多料 {diff.extra_area_px2:.0f}px^2"
               + (f", 另有 {len(diff.borderline_blobs)} 塊疑似對位誤差已排除"
                  f" ({diff.borderline_area_px2:.0f}px^2)" if diff.borderline_blobs else "")
+              + (f", {len(diff.no_evidence_blobs)} 塊孔洞沒有影像證據已排除"
+                 f" ({diff.no_evidence_area_px2:.0f}px^2)" if diff.no_evidence_blobs else "")
               + (f", {len(diff.out_of_scope_blobs)} 塊在偵測範圍外已排除"
                  f" ({diff.out_of_scope_area_px2:.0f}px^2)" if diff.out_of_scope_blobs else ""))
         for j, b in enumerate(diff.missing_blobs, 1):
@@ -2379,6 +2511,8 @@ def run_pipeline(golden_path: str, sample_path: str, roi_path: str = None,
             "heatmap_visualization": heatmap_path,
             "diff_n_borderline": len(diff.borderline_blobs),
             "diff_borderline_area_px2": diff.borderline_area_px2,
+            "diff_n_no_evidence": len(diff.no_evidence_blobs),
+            "diff_no_evidence_area_px2": diff.no_evidence_area_px2,
             "diff_trusted": diff.trusted,
             "diff_trust_limit_px": diff.trust_limit_px,
         })

@@ -593,6 +593,10 @@ class InspectionResult:
     golden: object
     profile: GoldenProfile
     defects: List[dict]
+    # Edge appearance findings are evaluated after the geometry/mask comparison.
+    # Keep them on the result so the final verdict and both report formats use
+    # the same decision.
+    edge_scan: object = None
     out_dir: str = ""
     files: dict = field(default_factory=dict)
     elapsed_s: float = 0.0
@@ -786,7 +790,7 @@ def render_overlay(r: InspectionResult) -> np.ndarray:
                          (int(cx), int(cy)), 0.7 * s, (0, 255, 255), max(2, int(2 * s)))
 
     untrusted = r.verdict == "UNRELIABLE"
-    vcol = (0, 165, 255) if untrusted else ((0, 0, 255) if r.defects else (0, 200, 0))
+    vcol = (0, 165, 255) if untrusted else ((0, 0, 255) if r.verdict == "NG" else (0, 200, 0))
     y = int(50 * s)
     core._draw_label(vis, f"{r.verdict}   loss = {diff.area_loss_percent:.2f}%",
                      (int(16 * s), y), 1.3 * s, vcol, max(3, int(3 * s)))
@@ -801,6 +805,8 @@ def render_overlay(r: InspectionResult) -> np.ndarray:
         f"align       : {r.align_method}{' +mirror' if r.mirrored else ''}  "
         f"p90 {r.robust_residual_px:.1f} px  tol {diff.tolerance_px:.1f} px",
     ]
+    if r.edge_scan is not None:
+        lines.append(f"edge scan   : {r.edge_scan.n_anomalies} appearance anomaly(s)")
     for i, line in enumerate(lines):
         y += int(40 * s)
         col = (0, 165, 255) if (untrusted and i == 0) else (255, 255, 255)
@@ -898,6 +904,15 @@ def build_report_text(r: InspectionResult) -> str:
           f"垂直 {d_['relative_y'] * 100:.0f}%  ->  {d_['zone']}")
     A("")
 
+    if r.edge_scan is not None:
+        A(f"[Edge appearance scan]  {r.edge_scan.n_anomalies} anomaly region(s)")
+        if r.edge_scan.anomalies:
+            for i, anomaly in enumerate(r.edge_scan.anomalies, 1):
+                A(f"  E{i}: area={anomaly.area_px2:.0f}px^2  "
+                  f"peak={anomaly.peak_darkness:.1f}L ({anomaly.peak_k:.1f}x)  "
+                  f"arc={anomaly.arc_from}-{anomaly.arc_to}")
+        A("")
+
     if d.borderline_blobs:
         A(f"[疑似對位誤差]  {len(d.borderline_blobs)} 塊 "
           f"共 {d.borderline_area_px2:.0f} px^2 —— 已排除，不算缺陷")
@@ -930,6 +945,10 @@ def build_report_text(r: InspectionResult) -> str:
     if not d.trusted:
         A("  * 對位誤差超標，整圈邊界的錯位都會被當成缺陷。先確認兩張是同一種件、")
         A("    拍攝距離角度接近，再看缺陷數字。")
+    elif r.edge_scan is not None and r.edge_scan.anomalies:
+        A(f"  * Edge appearance scan found {r.edge_scan.n_anomalies} anomaly region(s); "
+          "the sample is NG even though the contour-mask comparison found no missing material.")
+        A("    Review the edge-scan and edge-defects images for the marked location.")
     elif not r.defects:
         A("  * 沒有偵測到缺陷。若肉眼看得到瑕疵卻沒抓到，可調小 ")
         A("    mask_diff.min_blob_area_px2 (目前的面積下限) 或檢查分割有沒有把裂痕填掉。")
@@ -999,6 +1018,23 @@ def build_report_dict(r: InspectionResult) -> dict:
             "items": [{"area_px2": b.area_px2, "max_width_px": round(b.max_thickness_px, 2),
                        "length_px": b.length_px, "category": b.category}
                       for b in d.out_of_scope_blobs],
+        },
+        "edge_scan": {
+            "performed": r.edge_scan is not None,
+            "n_anomalies": r.edge_scan.n_anomalies if r.edge_scan is not None else 0,
+            "threshold_L": round(r.edge_scan.threshold_L, 3) if r.edge_scan is not None else None,
+            "noise_L": round(r.edge_scan.noise_L, 3) if r.edge_scan is not None else None,
+            "anomalies": [
+                {
+                    "id": f"E{i}", "area_px2": round(a.area_px2, 3),
+                    "peak_darkness_L": round(a.peak_darkness, 3),
+                    "peak_k": round(a.peak_k, 3),
+                    "arc_from": a.arc_from, "arc_to": a.arc_to,
+                    "depth_from_px": round(a.depth_from_px, 3),
+                    "depth_to_px": round(a.depth_to_px, 3),
+                }
+                for i, a in enumerate(r.edge_scan.anomalies, 1)
+            ] if r.edge_scan is not None else [],
         },
         "defects": r.defects,
         "files": r.files,
@@ -1137,6 +1173,19 @@ def save_results(r: InspectionResult, out_root: str = RESULT_ROOT) -> Inspection
     def path(suffix):
         return os.path.join(out_dir, f"{stem}_{suffix}")
 
+    # Surface/appearance defects may not alter the contour.  Evaluate the
+    # edge scan before drawing or serializing the report so it can affect the
+    # verdict consistently.
+    scan = None
+    img_aligned = None
+    try:
+        scan, img_aligned = run_edge_scan(r)
+        r.edge_scan = scan
+        if scan is not None and scan.anomalies and r.diff.trusted:
+            r.verdict = "NG"
+    except Exception as e:
+        print(f"[EdgeScan] appearance scan failed: {e}")
+
     overlay = render_overlay(r)
     files = {}
     files["overlay"] = path("overlay.png")
@@ -1154,7 +1203,6 @@ def save_results(r: InspectionResult, out_root: str = RESULT_ROOT) -> Inspection
     # 刃口外觀掃描: 遮罩相減看不到「輪廓沒變的裂痕/崩損」，這張展開圖補那個洞。
     # 失敗不該讓整份報告作廢 —— 少一張輔助圖而已，印出來讓人知道就好。
     try:
-        scan, img_aligned = run_edge_scan(r)
         if scan is not None:
             files["edge_scan"] = path("edgescan.png")
             core.imwrite_unicode(files["edge_scan"], edge_scan.render_edge_scan(scan))

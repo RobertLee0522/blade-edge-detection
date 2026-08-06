@@ -1142,6 +1142,9 @@ class BladeInspectorGUI(tk.Tk):
                     method=method, roi=captured.get("roi"))
                 inspection.save_results(report)
                 summary["report_dir"] = report.out_dir
+                summary["verdict"] = report.verdict
+                if report.edge_scan is not None:
+                    summary["edge_n_anomalies"] = report.edge_scan.n_anomalies
                 # 讓「檢視」切換用得到這幾張圖。熱圖與刃口展開是 save_results
                 # 產的，路徑只有 report.files 知道。
                 summary["result_files"] = dict(report.files)
